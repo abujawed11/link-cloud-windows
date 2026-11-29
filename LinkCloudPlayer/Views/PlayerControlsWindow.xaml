@@ -272,7 +272,7 @@
                     </StackPanel>
 
                     <StackPanel Orientation="Horizontal" DockPanel.Dock="Right">
-                        <Button x:Name="SpeedButton" Style="{StaticResource IconButton}" Click="OnSpeedClick" ToolTip="Playback speed">
+                        <Button x:Name="SpeedButton" Style="{StaticResource IconButton}" Click="OnSpeedClick" ToolTip="Speed &amp; hardware decoding">
                             <Path Data="{StaticResource IconSpeed}" Style="{StaticResource IconPath}" />
                         </Button>
                         <Button x:Name="TracksButton" Style="{StaticResource IconButton}" Click="OnTracksClick" ToolTip="Audio &amp; Subtitles">
@@ -295,6 +295,13 @@
                 <StackPanel>
                     <TextBlock Text="Playback Speed" FontSize="20" FontWeight="SemiBold" Margin="0,0,0,12" />
                     <StackPanel x:Name="SpeedOptions" Orientation="Horizontal" />
+
+                    <Border Height="1" Background="#26FFFFFF" Margin="0,16,0,14" />
+                    <TextBlock Text="Hardware Decoding" FontSize="20" FontWeight="SemiBold" Margin="0,0,0,4" />
+                    <TextBlock Text="Decode video on the graphics card - smoother 4K/HEVC, lower CPU use. Changing it reopens the video at the same spot."
+                               FontSize="13" Foreground="#99FFFFFF" TextWrapping="Wrap" MaxWidth="420"
+                               HorizontalAlignment="Left" Margin="0,0,0,8" />
+                    <StackPanel x:Name="HwDecodingOptions" Orientation="Horizontal" />
                 </StackPanel>
             </Border>
 

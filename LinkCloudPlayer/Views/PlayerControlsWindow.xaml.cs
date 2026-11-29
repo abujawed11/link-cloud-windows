@@ -105,6 +105,8 @@ public partial class PlayerControlsWindow : Window
     public event Action? FullscreenToggleRequested;
     public event Action? ExitFullscreenRequested;
     public event Action? CloseRequested;
+    /// <summary>The user picked hardware decoding on (true) or off (false) in the speed panel.</summary>
+    public event Action<bool>? HardwareDecodingChanged;
 
     /// <param name="totalBytes">File size, for the buffered-range estimate (0 = unknown).</param>
     /// <param name="readBytes">Bytes the player has read from the stream so far.</param>
@@ -865,6 +867,26 @@ public partial class PlayerControlsWindow : Window
                 ClosePanels();
             };
             SpeedOptions.Children.Add(button);
+        }
+
+        HwDecodingOptions.Children.Clear();
+        var hwOn = AppSettings.Current.HardwareDecoding;
+        foreach (var (label, value) in new[] { ("On", true), ("Off", false) })
+        {
+            var selected = value == hwOn;
+            var button = new Button
+            {
+                Style = (Style)FindResource("OptionButton"),
+                Content = new TextBlock { Text = label, FontWeight = selected ? FontWeights.Bold : FontWeights.Normal },
+                Margin = new Thickness(2, 0, 2, 0),
+            };
+            if (selected) button.Foreground = Brushes.White;
+            button.Click += (_, _) =>
+            {
+                ClosePanels();
+                if (value != AppSettings.Current.HardwareDecoding) HardwareDecodingChanged?.Invoke(value);
+            };
+            HwDecodingOptions.Children.Add(button);
         }
     }
 

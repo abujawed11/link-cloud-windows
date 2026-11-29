@@ -33,10 +33,12 @@ public static class PlayerEngine
 
     private static LibVLC Create()
     {
-        // --avcodec-hw=none: software decoding only. Hardware-accelerated
-        // video decode/render is the most common source of a silent native
-        // crash (unrecoverable - can't be caught by any .NET try/catch) in
-        // LibVLC-based players; this trades some CPU usage for reliability.
+        // --avcodec-hw=none: the safe default for the engine as a whole.
+        // Each video then picks its decoder with a per-media option, from the
+        // user's "Hardware decoding" setting (PlayerView.CreateMedia).
+        // Hardware decode is the most common source of a silent native crash
+        // (uncatchable by any .NET try/catch) in LibVLC-based players, so it's
+        // protected by HardwareDecodingGuard, which turns it off after a crash.
         // --aout=directsound: measured on these files, Windows' default WASAPI
         // output starts ~0.5s late on a fresh player, so VLC drops and
         // flushes the first half-second of audio right after a (resumed)

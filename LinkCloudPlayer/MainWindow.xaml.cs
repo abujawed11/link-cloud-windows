@@ -25,6 +25,7 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         SourceInitialized += (_, _) => UseDarkTitleBar();
+        ContentRendered += (_, _) => NotifyIfHardwareDecodingWasDisabled();
         Closed += (_, _) => _mediaInfo?.Dispose();
         ShowLogin();
     }
@@ -186,6 +187,18 @@ public partial class MainWindow : Window
         Title = "Link Cloud Player";
         if (_mediaInfo is not null) _mediaInfo.Paused = false;
         _library?.OnReturnedFromPlayer();
+    }
+
+    private void NotifyIfHardwareDecodingWasDisabled()
+    {
+        if (!App.HardwareDecodingWasDisabled) return;
+        App.HardwareDecodingWasDisabled = false;
+        MessageBox.Show(this,
+            "Link Cloud Player closed unexpectedly last time while a video was playing with hardware decoding " +
+            "(this can be a graphics-driver crash).\n\n" +
+            "Hardware decoding has been turned off to be safe. If the app was simply closed from Task Manager, " +
+            "you can turn it back on in the player: speed button → Hardware Decoding → On.",
+            "Hardware decoding turned off", MessageBoxButton.OK, MessageBoxImage.Information);
     }
 
     // Windows 10 (20H1+) / 11: dark caption bar so it matches the app.

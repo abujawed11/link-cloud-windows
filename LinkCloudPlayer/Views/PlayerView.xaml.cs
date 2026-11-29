@@ -44,6 +44,7 @@ public partial class PlayerView : UserControl
     private StreamCacheProxy? _proxy;
     private readonly MediaPlayer _mediaPlayer;
     private Media _media;
+    private bool _mediaUsesHw;         // _media was created with hardware decoding on
     private readonly DispatcherTimer _progressTimer;
     private long _lastTimeMs;          // last position reported by libvlc (written on its thread)
     private long _restartedAtMs;
@@ -123,6 +124,7 @@ public partial class PlayerView : UserControl
         _controls.FullscreenToggleRequested += ToggleFullscreen;
         _controls.ExitFullscreenRequested += () => { if (_isFullscreen) ToggleFullscreen(); };
         _controls.CloseRequested += () => CloseRequested?.Invoke();
+        _controls.HardwareDecodingChanged += OnHardwareDecodingChanged;
         _controls.ContentRendered += (_, _) => RaiseReady();
         PositionControls(); // in place before it's first shown, not moved after
         _controls.Show();
@@ -148,7 +150,36 @@ public partial class PlayerView : UserControl
         // The surface's native window exists once this view is loaded. Set it
         // before Play, so libvlc never opens a video window of its own.
         _mediaPlayer.Hwnd = VideoSurface.Handle;
-        _mediaPlayer.Play(_media);
+        PlayCurrentMedia();
+    }
+
+    // Plays _media, keeping the hardware-decoding crash guard armed for
+    // exactly as long as a hardware-decoded media can be live: armed before
+    // a hardware one starts, disarmed only after Play() has stopped (and torn
+    // down) a hardware one being replaced by a software one.
+    private void PlayCurrentMedia()
+    {
+        if (_mediaUsesHw)
+        {
+            HardwareDecodingGuard.Begin();
+            _mediaPlayer.Play(_media);
+        }
+        else
+        {
+            _mediaPlayer.Play(_media);
+            HardwareDecodingGuard.End();
+        }
+    }
+
+    // The user flipped "Hardware decoding" in the player: save it and reopen
+    // the video at the same spot with the new decoder.
+    private void OnHardwareDecodingChanged(bool enabled)
+    {
+        if (_cleanedUp || AppSettings.Current.HardwareDecoding == enabled) return;
+        AppSettings.Current.HardwareDecoding = enabled;
+        AppSettings.Current.Save();
+        AppLog.Write("stream.log", $"hardware decoding turned {(enabled ? "on" : "off")} by the user - reopening");
+        Reconnect();
     }
 
     private void RaiseReady()
@@ -200,8 +231,12 @@ public partial class PlayerView : UserControl
     private Media CreateMedia(long startMs, IReadOnlyList<string> externalSubtitles)
     {
         var media = new Media(_libVlc, _proxy?.Url ?? _originUrl(), FromType.FromLocation);
-        // Software decoding (see PlayerEngine); set per-media too, belt and suspenders.
-        media.AddOption(":avcodec-hw=none");
+        // Decoder per the user's setting. This per-media option overrides the
+        // engine's global --avcodec-hw=none (verified: d3d11va then decodes to
+        // d3d11va_vld surfaces on the GPU; none decodes to yuv420p on the CPU).
+        // If the GPU can't decode a particular format, libvlc falls back to the CPU by itself.
+        _mediaUsesHw = AppSettings.Current.HardwareDecoding;
+        media.AddOption(_mediaUsesHw ? ":avcodec-hw=d3d11va" : ":avcodec-hw=none");
         media.AddOption($":network-caching={NetworkCachingMs}");
         if (startMs > 0)
             media.AddOption(":start-time=" + (startMs / 1000.0).ToString("0.###", CultureInfo.InvariantCulture));
@@ -257,7 +292,7 @@ public partial class PlayerView : UserControl
 
         var old = _media;
         _media = CreateMedia(resumeAt, subtitles);
-        _mediaPlayer.Play(_media);
+        PlayCurrentMedia();
         old.Dispose();
     }
 
@@ -448,6 +483,8 @@ public partial class PlayerView : UserControl
         _mediaPlayer.Dispose();
         VideoSurface.Dispose();
         _media.Dispose();
+        // Everything that touched the GPU decoder is gone: this playback ended normally.
+        HardwareDecodingGuard.End();
         // Stopped first, so VLC isn't mid-read when the local server goes away.
         _proxy?.Dispose();
         _proxy = null;
