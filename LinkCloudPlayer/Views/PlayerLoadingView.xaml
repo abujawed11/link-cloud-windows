@@ -2,19 +2,22 @@
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              Background="Black" Foreground="White" FontFamily="Segoe UI"
-             Focusable="True" FocusVisualStyle="{x:Null}">
+             Focusable="True" FocusVisualStyle="{x:Null}"
+             UseLayoutRounding="True" SnapsToDevicePixels="True">
     <!-- Shown the moment Play is clicked, while the player engine and the
          stream connection are being set up. Looks the same as the player's
          own startup cover (PlayerControlsWindow), so the hand-over to the
          real player is seamless. -->
     <Grid>
         <DockPanel VerticalAlignment="Top" Margin="16,14,16,0">
-            <Button x:Name="BackButton" DockPanel.Dock="Left" Width="44" Height="44" Cursor="Hand"
+            <!-- Same size/margins as the player's back button (IconButton +
+                 IconPath in PlayerControlsWindow), so nothing shifts at the handoff. -->
+            <Button x:Name="BackButton" DockPanel.Dock="Left" Width="44" Height="44" Margin="2,0" Cursor="Hand"
                     Focusable="False" ToolTip="Back" Click="OnBackClick">
                 <Button.Template>
                     <ControlTemplate TargetType="Button">
                         <Border Background="#01000000">
-                            <Path Fill="White" Stretch="Uniform" Width="24" Height="24"
+                            <Path Fill="White" Stretch="Uniform" Width="28" Height="28"
                                   Data="M20,11V13H8L13.5,18.5L12.08,19.92L4.16,12L12.08,4.08L13.5,5.5L8,11H20Z" />
                         </Border>
                     </ControlTemplate>

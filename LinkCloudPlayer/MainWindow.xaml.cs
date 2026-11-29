@@ -1,5 +1,6 @@
 ﻿using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Interop;
 using LibVLCSharp.Shared;
 using LinkCloudPlayer.Models;
@@ -57,6 +58,14 @@ public partial class MainWindow : Window
     // Shows a loading screen straight away, then gets the player engine
     // (normally already warmed up at startup) and the local stream cache
     // ready in the background, and only then swaps in the real player.
+    //
+    // Smoothness:
+    //  - nothing slow runs on the UI thread while the loading screen is up
+    //    (the proxy's HTTP probe and disk setup run on the thread pool), so
+    //    it appears at once and its spinner never hitches;
+    //  - the loading screen stays up until the player's own startup cover
+    //    (which looks identical, spinner in phase) has drawn on top of it,
+    //    so there is no blank frame or jump at the handoff.
     private async void OpenPlayer(FileItem file, string title, long startMs)
     {
         if (_apiClient is null) return;
@@ -64,23 +73,28 @@ public partial class MainWindow : Window
         var cts = _openCts = new CancellationTokenSource();
         if (_mediaInfo is not null) _mediaInfo.Paused = true; // keep bandwidth for playback
 
+        // The loading screen and, later, the player share one container, so
+        // the player can be added (hidden) underneath before the loading
+        // screen is removed. Moving either into a different parent would
+        // unload it - for PlayerView that means shutting playback down.
+        var stage = new Grid();
         var loading = new PlayerLoadingView(title);
         loading.CancelRequested += () =>
         {
             cts.Cancel();
-            if (ReferenceEquals(RootContent.Content, loading)) ReturnToLibrary();
+            if (ReferenceEquals(RootContent.Content, stage)) ReturnToLibrary();
         };
-        RootContent.Content = loading;
+        stage.Children.Add(loading);
+        RootContent.Content = stage;
         Title = $"{title} - Link Cloud Player";
 
         var originUrl = _apiClient.BuildStreamUrl(file.Id);
         LibVLC libVlc;
         StreamCacheProxy? proxy = null;
+        var proxyTask = Task.Run(() => StartProxyAsync(originUrl, cts.Token));
         try
         {
-            var engineTask = PlayerEngine.GetAsync();
-            var proxyTask = StartProxyAsync(originUrl, cts.Token);
-            libVlc = await engineTask;
+            libVlc = await PlayerEngine.GetAsync();
             proxy = await proxyTask;
         }
         catch (OperationCanceledException) when (cts.IsCancellationRequested)
@@ -90,25 +104,39 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             App.LogToFile("OpenPlayer", ex);
-            if (ReferenceEquals(RootContent.Content, loading))
+            // The engine failed; don't leave a started proxy downloading in the background.
+            _ = proxyTask.ContinueWith(t => { if (t.IsCompletedSuccessfully) t.Result?.Dispose(); },
+                TaskScheduler.Default);
+            if (ReferenceEquals(RootContent.Content, stage))
                 loading.ShowError($"Couldn't start the player: {ex.Message}");
             return;
         }
 
         // Backed out (or picked something else) while this was loading.
-        if (cts.IsCancellationRequested || !ReferenceEquals(RootContent.Content, loading))
+        if (cts.IsCancellationRequested || !ReferenceEquals(RootContent.Content, stage))
         {
             proxy?.Dispose();
             return;
         }
 
-        var player = new PlayerView(file, title, libVlc, originUrl, proxy, startMs, _progress);
+        // Hidden (not Collapsed): it is laid out and loaded, so its controls
+        // overlay opens and draws its cover, but the native video surface
+        // stays hidden until the loading screen is gone.
+        var player = new PlayerView(file, title, libVlc, originUrl, proxy, startMs, _progress)
+        {
+            Visibility = Visibility.Hidden,
+        };
         player.CloseRequested += () =>
         {
             player.Shutdown(); // saves progress before the library re-reads it
             ReturnToLibrary();
         };
-        RootContent.Content = player;
+        player.Ready += () =>
+        {
+            stage.Children.Remove(loading);
+            player.Visibility = Visibility.Visible;
+        };
+        stage.Children.Insert(0, player);
     }
 
     // The local caching proxy (see StreamCacheProxy). If it can't start -

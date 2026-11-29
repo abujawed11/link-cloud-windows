@@ -973,12 +973,11 @@ public partial class PlayerControlsWindow : Window
         BufferingPanel.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
         if (visible)
         {
-            SpinnerRotate.BeginAnimation(RotateTransform.AngleProperty,
-                new DoubleAnimation(0, 360, TimeSpan.FromSeconds(0.9)) { RepeatBehavior = RepeatBehavior.Forever });
+            SpinnerAnimation.Start(SpinnerRotate); // in phase with PlayerLoadingView's spinner
         }
         else
         {
-            SpinnerRotate.BeginAnimation(RotateTransform.AngleProperty, null);
+            SpinnerAnimation.Stop(SpinnerRotate);
         }
     }
 

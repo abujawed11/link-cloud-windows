@@ -2,7 +2,6 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
-using System.Windows.Media.Animation;
 using System.Windows.Threading;
 
 namespace LinkCloudPlayer.Views;
@@ -33,22 +32,21 @@ public partial class PlayerLoadingView : UserControl
 
         Loaded += (_, _) =>
         {
-            SpinnerRotate.BeginAnimation(RotateTransform.AngleProperty,
-                new DoubleAnimation(0, 360, TimeSpan.FromSeconds(0.9)) { RepeatBehavior = RepeatBehavior.Forever });
+            SpinnerAnimation.Start(SpinnerRotate);
             _slowTimer.Start();
             Focus();
         };
         Unloaded += (_, _) =>
         {
             _slowTimer.Stop();
-            SpinnerRotate.BeginAnimation(RotateTransform.AngleProperty, null);
+            SpinnerAnimation.Stop(SpinnerRotate);
         };
     }
 
     public void ShowError(string message)
     {
         _slowTimer.Stop();
-        SpinnerRotate.BeginAnimation(RotateTransform.AngleProperty, null);
+        SpinnerAnimation.Stop(SpinnerRotate);
         Spinner.Visibility = Visibility.Collapsed;
         StatusText.Foreground = new SolidColorBrush(Color.FromRgb(0xf8, 0x71, 0x71));
         StatusText.FontSize = 16;

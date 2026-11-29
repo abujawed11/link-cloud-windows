@@ -63,6 +63,14 @@ public partial class PlayerView : UserControl
 
     public event Action? CloseRequested;
 
+    /// <summary>
+    /// Raised once the controls overlay (with its "Loading..." startup cover)
+    /// has drawn its first frame. From then on the cover hides everything
+    /// underneath, so whatever was shown while opening can be removed
+    /// without a blank frame in between.
+    /// </summary>
+    public event Action? Ready;
+
     /// <param name="libVlc">The shared engine from <see cref="PlayerEngine"/>.</param>
     /// <param name="originUrl">The server stream URL (used directly if there's no proxy).</param>
     /// <param name="proxy">Local caching proxy, owned (and disposed) by this view from now on.</param>
@@ -115,7 +123,13 @@ public partial class PlayerView : UserControl
         _controls.FullscreenToggleRequested += ToggleFullscreen;
         _controls.ExitFullscreenRequested += () => { if (_isFullscreen) ToggleFullscreen(); };
         _controls.CloseRequested += () => CloseRequested?.Invoke();
+        _controls.ContentRendered += (_, _) => RaiseReady();
+        PositionControls(); // in place before it's first shown, not moved after
         _controls.Show();
+        // Safety net: never leave the opening screen up if no render is reported.
+        var readyFallback = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        readyFallback.Tick += (_, _) => { readyFallback.Stop(); RaiseReady(); };
+        readyFallback.Start();
 
         _host.LocationChanged += OnHostMoved;
         _host.SizeChanged += OnHostMoved;
@@ -130,6 +144,16 @@ public partial class PlayerView : UserControl
         PositionControls();
         _progressTimer.Start();
         if (_pendingError is not null) _controls.ShowError(_pendingError);
+    }
+
+    private void RaiseReady()
+    {
+        var ready = Ready;
+        Ready = null; // once
+        if (ready is null || _cleanedUp) return;
+        // One more render pass so the overlay frame is really on screen
+        // before the screen beneath it is swapped.
+        Dispatcher.BeginInvoke(() => { if (!_cleanedUp) ready(); }, DispatcherPriority.Background);
     }
 
     private long? ReadBytes()
