@@ -196,6 +196,8 @@
                             <Border Background="#33FFFFFF" CornerRadius="2" />
                             <Border x:Name="SeekBufferedFill" Background="#66FFFFFF" CornerRadius="2"
                                     HorizontalAlignment="Left" Width="0" />
+                            <!-- Exact downloaded ranges, when the stream cache is in use -->
+                            <Canvas x:Name="SeekBufferedRanges" ClipToBounds="True" />
                             <Border x:Name="SeekHoverFill" Background="#40FFFFFF" CornerRadius="2"
                                     HorizontalAlignment="Left" Width="0" Visibility="Collapsed" />
                             <Border x:Name="SeekFill" Background="{StaticResource AccentBrush}" CornerRadius="2"

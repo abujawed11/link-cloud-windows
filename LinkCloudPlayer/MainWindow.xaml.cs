@@ -1,6 +1,7 @@
 ﻿using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
+using LibVLCSharp.Shared;
 using LinkCloudPlayer.Models;
 using LinkCloudPlayer.Services;
 using LinkCloudPlayer.Views;
@@ -17,6 +18,7 @@ public partial class MainWindow : Window
     private LibraryView? _library;
     private MediaInfoService? _mediaInfo;
     private readonly WatchProgressStore _progress = new();
+    private CancellationTokenSource? _openCts;
 
     public MainWindow()
     {
@@ -52,22 +54,89 @@ public partial class MainWindow : Window
         RootContent.Content = _library;
     }
 
-    private void OpenPlayer(FileItem file, string title, long startMs)
+    // Shows a loading screen straight away, then gets the player engine
+    // (normally already warmed up at startup) and the local stream cache
+    // ready in the background, and only then swaps in the real player.
+    private async void OpenPlayer(FileItem file, string title, long startMs)
     {
         if (_apiClient is null) return;
+        _openCts?.Cancel();
+        var cts = _openCts = new CancellationTokenSource();
         if (_mediaInfo is not null) _mediaInfo.Paused = true; // keep bandwidth for playback
 
-        var player = new PlayerView(file, title, _apiClient.BuildStreamUrl(file.Id), startMs, _progress);
+        var loading = new PlayerLoadingView(title);
+        loading.CancelRequested += () =>
+        {
+            cts.Cancel();
+            if (ReferenceEquals(RootContent.Content, loading)) ReturnToLibrary();
+        };
+        RootContent.Content = loading;
+        Title = $"{title} - Link Cloud Player";
+
+        var originUrl = _apiClient.BuildStreamUrl(file.Id);
+        LibVLC libVlc;
+        StreamCacheProxy? proxy = null;
+        try
+        {
+            var engineTask = PlayerEngine.GetAsync();
+            var proxyTask = StartProxyAsync(originUrl, cts.Token);
+            libVlc = await engineTask;
+            proxy = await proxyTask;
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested)
+        {
+            return;
+        }
+        catch (Exception ex)
+        {
+            App.LogToFile("OpenPlayer", ex);
+            if (ReferenceEquals(RootContent.Content, loading))
+                loading.ShowError($"Couldn't start the player: {ex.Message}");
+            return;
+        }
+
+        // Backed out (or picked something else) while this was loading.
+        if (cts.IsCancellationRequested || !ReferenceEquals(RootContent.Content, loading))
+        {
+            proxy?.Dispose();
+            return;
+        }
+
+        var player = new PlayerView(file, title, libVlc, originUrl, proxy, startMs, _progress);
         player.CloseRequested += () =>
         {
             player.Shutdown(); // saves progress before the library re-reads it
-            RootContent.Content = _library;
-            if (_mediaInfo is not null) _mediaInfo.Paused = false;
-            _library?.OnReturnedFromPlayer();
+            ReturnToLibrary();
         };
         RootContent.Content = player;
-        Title = $"{title} - Link Cloud Player";
-        player.Unloaded += (_, _) => Title = "Link Cloud Player";
+    }
+
+    // The local caching proxy (see StreamCacheProxy). If it can't start -
+    // server unreachable, no Range support, disk full - playback falls back
+    // to VLC streaming the server URL directly.
+    private static async Task<StreamCacheProxy?> StartProxyAsync(string originUrl, CancellationToken ct)
+    {
+        try
+        {
+            return await StreamCacheProxy.StartAsync(originUrl, ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write("stream.log", $"stream cache unavailable, streaming directly: {ex.Message}");
+            return null;
+        }
+    }
+
+    private void ReturnToLibrary()
+    {
+        RootContent.Content = _library;
+        Title = "Link Cloud Player";
+        if (_mediaInfo is not null) _mediaInfo.Paused = false;
+        _library?.OnReturnedFromPlayer();
     }
 
     // Windows 10 (20H1+) / 11: dark caption bar so it matches the app.

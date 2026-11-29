@@ -5,6 +5,7 @@ using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Threading;
 using LibVLCSharp.Shared;
+using LinkCloudPlayer.Services;
 using MediaPlayer = LibVLCSharp.Shared.MediaPlayer;
 using Microsoft.Win32;
 
@@ -35,12 +36,30 @@ public partial class PlayerControlsWindow : Window
     private readonly DispatcherTimer _hideTimer;
     private readonly DispatcherTimer _bufferTimer;
 
-    // Buffered-range estimate (see UpdateBuffered)
+    // Buffered-range estimate (see UpdateBuffered) - used only without a proxy
     private readonly long _totalBytes;
     private readonly Func<long?> _readBytes;
     private long _bufferBaseBytes;
     private long _bufferBaseMs;
     private double _bufferedFraction;
+
+    // Stream cache (exact buffered ranges, network stall detection)
+    private StreamCacheProxy? _proxy;
+    private List<(double Start, double End)> _cachedRanges = [];
+    private readonly List<Border> _rangeBars = [];
+    private long _lastDownloaded;
+    private DateTime _lastSpeedSample = DateTime.UtcNow;
+    private double _speedBps;
+    private DateTime _lastTimeAdvance = DateTime.UtcNow;
+    private long _lastSeenTime = -1;
+    private bool _netIndicatorShown;
+
+    // User's track choices, re-applied if the stream is reopened (PlayerView.Reconnect)
+    private int? _chosenAudio;
+    private int? _chosenSpu;
+    private readonly List<string> _externalSubtitles = [];
+    private bool _reapplyTracks;
+    private DispatcherTimer? _reapplyTimer;
 
     // Seek state
     private bool _scrubbing;
@@ -79,7 +98,9 @@ public partial class PlayerControlsWindow : Window
     /// <param name="totalBytes">File size, for the buffered-range estimate (0 = unknown).</param>
     /// <param name="readBytes">Bytes the player has read from the stream so far.</param>
     /// <param name="startMs">Where playback starts (resume position).</param>
-    public PlayerControlsWindow(MediaPlayer mediaPlayer, string title, long totalBytes, Func<long?> readBytes, long startMs)
+    /// <param name="proxy">The local stream cache, if playback goes through one.</param>
+    public PlayerControlsWindow(MediaPlayer mediaPlayer, string title, long totalBytes, Func<long?> readBytes, long startMs,
+        StreamCacheProxy? proxy)
     {
         InitializeComponent();
         _mediaPlayer = mediaPlayer;
@@ -87,6 +108,7 @@ public partial class PlayerControlsWindow : Window
         _totalBytes = totalBytes;
         _readBytes = readBytes;
         _bufferBaseMs = startMs;
+        _proxy = proxy;
 
         _bufferTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
         _bufferTimer.Tick += (_, _) => UpdateBuffered();
@@ -129,6 +151,7 @@ public partial class PlayerControlsWindow : Window
         // that teardown call is exactly how this used to hang on close.
         _hideTimer.Stop();
         _bufferTimer.Stop();
+        _reapplyTimer?.Stop();
         _mediaPlayer.TimeChanged -= OnTimeChanged;
         _mediaPlayer.LengthChanged -= OnLengthChanged;
         _mediaPlayer.Playing -= OnPlaying;
@@ -155,6 +178,39 @@ public partial class PlayerControlsWindow : Window
         ErrorText.Visibility = Visibility.Visible;
         ShowChrome();
     }
+
+    /// <summary>Shown while PlayerView reopens the stream after a playback error.</summary>
+    public void ShowReconnecting()
+    {
+        if (_closed) return;
+        ErrorText.Visibility = Visibility.Collapsed;
+        SetBuffering(true, "Reconnecting...");
+    }
+
+    /// <summary>Called right before PlayerView reopens the stream at <paramref name="ms"/>.</summary>
+    public void OnPlaybackRestarting(long ms)
+    {
+        if (_closed) return;
+        ErrorText.Visibility = Visibility.Collapsed;
+        _pendingSeekMs = ms;
+        _pendingSeekAt = DateTime.UtcNow.AddSeconds(10); // hold the bar while it reconnects
+        _bufferBaseMs = ms;
+        _bufferBaseBytes = 0; // new Media, fresh statistics
+        _bufferedFraction = 0;
+        _reapplyTracks = true;
+    }
+
+    /// <summary>PlayerView fell back from the stream cache to direct streaming.</summary>
+    public void SetProxy(StreamCacheProxy? proxy)
+    {
+        _proxy = proxy;
+        _cachedRanges = [];
+        _netIndicatorShown = false;
+        RenderSeekBar(_displayFraction);
+    }
+
+    /// <summary>Subtitle files the user loaded, as file URIs.</summary>
+    public IReadOnlyList<string> ExternalSubtitles => _externalSubtitles.ToList();
 
     /// <summary>Handles a player keyboard shortcut. Returns true if the key was used.</summary>
     public bool HandleKey(Key key)
@@ -307,6 +363,11 @@ public partial class PlayerControlsWindow : Window
 
     private void OnTimeChanged(object? sender, MediaPlayerTimeChangedEventArgs e) => OnUi(() =>
     {
+        if (e.Time != _lastSeenTime)
+        {
+            _lastSeenTime = e.Time;
+            _lastTimeAdvance = DateTime.UtcNow;
+        }
         if (!_revealed)
         {
             UpdateProgress(e.Time, _mediaPlayer.Length); // bar already at the resume point when it fades in
@@ -333,6 +394,7 @@ public partial class PlayerControlsWindow : Window
         PlayPauseIcon.Data = (Geometry)FindResource("IconPause");
         SetBuffering(false);
         RestartHideTimer();
+        if (_reapplyTracks) ReapplyTracksWhenReady();
         // Safety net in case no TimeChanged arrives (unusual streams).
         if (!_revealed)
         {
@@ -341,6 +403,27 @@ public partial class PlayerControlsWindow : Window
             fallback.Start();
         }
     });
+
+    // After a reconnect: once the reopened stream's tracks are known, put
+    // back the audio/subtitle track and speed the user had picked.
+    private void ReapplyTracksWhenReady()
+    {
+        _reapplyTracks = false;
+        _reapplyTimer?.Stop();
+        var started = DateTime.UtcNow;
+        _reapplyTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
+        _reapplyTimer.Tick += (_, _) =>
+        {
+            if (_closed) { _reapplyTimer?.Stop(); return; }
+            var ready = _mediaPlayer.AudioTrackCount > 0 || _mediaPlayer.SpuCount > 0;
+            if (!ready && DateTime.UtcNow - started < TimeSpan.FromSeconds(6)) return;
+            _reapplyTimer?.Stop();
+            if (_chosenAudio is int audio) _mediaPlayer.SetAudioTrack(audio);
+            if (_chosenSpu is int spu) _mediaPlayer.SetSpu(spu);
+            if (Math.Abs(_rate - 1f) > 0.001f) _mediaPlayer.SetRate(_rate);
+        };
+        _reapplyTimer.Start();
+    }
 
     // Fades out the startup cover and fades in the bottom bar.
     private void Reveal()
@@ -393,18 +476,86 @@ public partial class PlayerControlsWindow : Window
         _displayFraction = fraction;
         var width = SeekArea.ActualWidth;
         SeekFill.Width = fraction * width;
-        SeekBufferedFill.Width = Math.Max(_bufferedFraction, fraction) * width;
+        SeekBufferedFill.Width = _proxy is null ? Math.Max(_bufferedFraction, fraction) * width : 0;
+        RenderCachedRanges(width);
         Canvas.SetLeft(SeekThumb, fraction * width - SeekThumb.Width / 2);
     }
 
-    // libvlc doesn't expose which byte ranges are downloaded (unlike a
-    // browser's <video>.buffered), so this estimates it: bytes read since the
-    // last seek, as a share of the file size, added to where that seek
-    // landed. Assumes a roughly even bitrate across the file - close enough
-    // for a progress hint.
+    // One bar per downloaded range (byte position mapped to time assuming
+    // an even bitrate - the ranges themselves are exact).
+    private void RenderCachedRanges(double width)
+    {
+        List<(double Start, double End)> ranges = _proxy is null ? [] : _cachedRanges;
+        while (_rangeBars.Count < ranges.Count)
+        {
+            var bar = new Border { Background = SeekBufferedFill.Background, CornerRadius = new CornerRadius(2), Height = 4 };
+            _rangeBars.Add(bar);
+            SeekBufferedRanges.Children.Add(bar);
+        }
+        for (var i = 0; i < _rangeBars.Count; i++)
+        {
+            var bar = _rangeBars[i];
+            if (i >= ranges.Count) { bar.Visibility = Visibility.Collapsed; continue; }
+            var (start, end) = ranges[i];
+            bar.Visibility = Visibility.Visible;
+            Canvas.SetLeft(bar, start * width);
+            bar.Width = Math.Max(1, (end - start) * width);
+        }
+    }
+
+    // Every 500 ms: buffered ranges for the seek bar, plus a "Buffering" /
+    // "Reconnecting" indicator when the video is stuck waiting for the network.
     private void UpdateBuffered()
     {
         if (_closed) return;
+        if (_proxy is null) { UpdateBufferedEstimate(); return; }
+
+        _cachedRanges = _proxy.GetCachedRanges();
+        if (!_scrubbing) RenderSeekBar(_displayFraction);
+
+        var now = DateTime.UtcNow;
+        var downloaded = _proxy.BytesDownloaded;
+        var dt = (now - _lastSpeedSample).TotalSeconds;
+        if (dt > 0)
+        {
+            var instant = (downloaded - _lastDownloaded) / dt;
+            _speedBps = _speedBps <= 0 ? instant : _speedBps * 0.7 + instant * 0.3;
+        }
+        _lastDownloaded = downloaded;
+        _lastSpeedSample = now;
+
+        // VLC keeps ~1s decoded, so a short wait on the network is invisible;
+        // only report it once playback itself has actually stopped moving.
+        var state = _mediaPlayer.State;
+        var stuck = _revealed
+                    && state is VLCState.Playing or VLCState.Buffering
+                    && _proxy.CurrentStall is { TotalSeconds: > 1.5 }
+                    && now - _lastTimeAdvance > TimeSpan.FromSeconds(1);
+        if (stuck)
+        {
+            var text = _proxy.NetworkState == StreamNetworkState.Reconnecting
+                ? "Connection lost - reconnecting..."
+                : $"Buffering...  {FormatSpeed(_speedBps)}";
+            _netIndicatorShown = true;
+            SetBuffering(true, text);
+        }
+        else if (_netIndicatorShown)
+        {
+            _netIndicatorShown = false;
+            SetBuffering(false);
+        }
+    }
+
+    private static string FormatSpeed(double bytesPerSecond) =>
+        bytesPerSecond >= 1024 * 1024 ? $"{bytesPerSecond / (1024 * 1024):0.0} MB/s" : $"{bytesPerSecond / 1024:0} KB/s";
+
+    // Without the proxy, libvlc doesn't expose which byte ranges are
+    // downloaded (unlike a browser's <video>.buffered), so this estimates it:
+    // bytes read since the last seek, as a share of the file size, added to
+    // where that seek landed. Assumes a roughly even bitrate across the file
+    // - close enough for a progress hint.
+    private void UpdateBufferedEstimate()
+    {
         var length = _mediaPlayer.Length;
         if (length <= 0 || _totalBytes <= 0) return;
         if (_readBytes() is not long read) return;
@@ -655,6 +806,7 @@ public partial class PlayerControlsWindow : Window
             AudioOptions.Children.Add(MakeOption(track.Name ?? $"Track {id}", _mediaPlayer.AudioTrack == id, () =>
             {
                 _mediaPlayer.SetAudioTrack(id);
+                _chosenAudio = id;
                 BuildTracksPanel();
             }));
         }
@@ -665,6 +817,7 @@ public partial class PlayerControlsWindow : Window
         SubtitleOptions.Children.Add(MakeOption("Off", _mediaPlayer.Spu == -1, () =>
         {
             _mediaPlayer.SetSpu(-1);
+            _chosenSpu = -1;
             BuildTracksPanel();
         }));
         foreach (var track in _mediaPlayer.SpuDescription)
@@ -674,6 +827,7 @@ public partial class PlayerControlsWindow : Window
             SubtitleOptions.Children.Add(MakeOption(track.Name ?? $"Track {id}", _mediaPlayer.Spu == id, () =>
             {
                 _mediaPlayer.SetSpu(id);
+                _chosenSpu = id;
                 BuildTracksPanel();
             }));
         }
@@ -716,6 +870,8 @@ public partial class PlayerControlsWindow : Window
 
         var uri = new Uri(dialog.FileName).AbsoluteUri;
         _mediaPlayer.AddSlave(MediaSlaveType.Subtitle, uri, true);
+        _externalSubtitles.Add(uri);
+        _chosenSpu = null; // its track id isn't known yet - leave the selection to libvlc
         // The added slave takes a moment to register as a selectable track.
         Dispatcher.InvokeAsync(async () =>
         {

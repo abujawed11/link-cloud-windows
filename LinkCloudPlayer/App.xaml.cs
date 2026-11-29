@@ -37,6 +37,12 @@ public partial class App : Application
         };
 
         Core.Initialize(); // loads libvlc from the VideoLAN.LibVLC.Windows package; must run once before any LibVLC instance
+
+        // Load VLC's plugins now, in the background, so the first Play
+        // doesn't have to (see PlayerEngine).
+        PlayerEngine.Warmup();
+        // Stream-cache folders left behind by a crash or a killed process.
+        Task.Run(StreamCacheProxy.CleanupStale);
     }
 
     public static void LogToFile(string source, Exception? ex) =>
