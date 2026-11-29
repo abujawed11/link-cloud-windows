@@ -91,7 +91,8 @@ public partial class MainWindow : Window
         var originUrl = _apiClient.BuildStreamUrl(file.Id);
         LibVLC libVlc;
         StreamCacheProxy? proxy = null;
-        var proxyTask = Task.Run(() => StartProxyAsync(originUrl, cts.Token));
+        var apiClient = _apiClient;
+        var proxyTask = Task.Run(() => StartProxyAsync(originUrl, ct => RenewStreamUrlAsync(apiClient, file.Id), cts.Token));
         try
         {
             libVlc = await PlayerEngine.GetAsync();
@@ -122,7 +123,7 @@ public partial class MainWindow : Window
         // Hidden (not Collapsed): it is laid out and loaded, so its controls
         // overlay opens and draws its cover, but the native video surface
         // stays hidden until the loading screen is gone.
-        var player = new PlayerView(file, title, libVlc, originUrl, proxy, startMs, _progress)
+        var player = new PlayerView(file, title, libVlc, () => apiClient.BuildStreamUrl(file.Id), proxy, startMs, _progress)
         {
             Visibility = Visibility.Hidden,
         };
@@ -142,11 +143,12 @@ public partial class MainWindow : Window
     // The local caching proxy (see StreamCacheProxy). If it can't start -
     // server unreachable, no Range support, disk full - playback falls back
     // to VLC streaming the server URL directly.
-    private static async Task<StreamCacheProxy?> StartProxyAsync(string originUrl, CancellationToken ct)
+    private static async Task<StreamCacheProxy?> StartProxyAsync(string originUrl,
+        Func<CancellationToken, Task<string?>> renewUrl, CancellationToken ct)
     {
         try
         {
-            return await StreamCacheProxy.StartAsync(originUrl, ct);
+            return await StreamCacheProxy.StartAsync(originUrl, renewUrl, ct);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -157,6 +159,25 @@ public partial class MainWindow : Window
             AppLog.Write("stream.log", $"stream cache unavailable, streaming directly: {ex.Message}");
             return null;
         }
+    }
+
+    // Called by the stream cache (on a background thread) when the server
+    // rejects the stream URL mid-playback - normally because the login token
+    // in it expired. If the session really has expired, signs in again with
+    // the saved login (only possible if "remember me" was used), which
+    // refreshes the token cookie that BuildStreamUrl reads. Null = can't.
+    private static async Task<string?> RenewStreamUrlAsync(ApiClient apiClient, int fileId)
+    {
+        if (await apiClient.MeAsync() is null)
+        {
+            var saved = CredentialStore.Load();
+            if (saved is null
+                || !Uri.TryCreate(saved.ServerUrl, UriKind.Absolute, out var savedUri)
+                || Uri.Compare(savedUri, apiClient.BaseUri, UriComponents.SchemeAndServer, UriFormat.Unescaped, StringComparison.OrdinalIgnoreCase) != 0)
+                return null;
+            await apiClient.LoginAsync(saved.Email, saved.Password);
+        }
+        return apiClient.BuildStreamUrl(fileId);
     }
 
     private void ReturnToLibrary()

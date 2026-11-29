@@ -48,7 +48,13 @@ public sealed class StreamCacheProxy : IDisposable
 
     public static readonly string CacheRoot = Path.Combine(Path.GetTempPath(), "LinkCloudPlayer", "stream-cache");
 
-    private readonly string _originUrl;
+    // Swapped for a fresh one if the login token in it expires (see _renewUrl).
+    private volatile string _originUrl;
+    private readonly Func<CancellationToken, Task<string?>>? _renewUrl;
+    // The file's validators from the first response: a later response that
+    // doesn't match means the file was replaced on the server mid-playback.
+    private string? _etag;
+    private DateTimeOffset? _lastModified;
     private readonly HttpClient _http;
     private readonly CancellationTokenSource _cts = new();
     private readonly object _gate = new();
@@ -106,9 +112,10 @@ public sealed class StreamCacheProxy : IDisposable
         get { lock (_gate) return _stallSince is DateTime t ? DateTime.UtcNow - t : null; }
     }
 
-    private StreamCacheProxy(string originUrl)
+    private StreamCacheProxy(string originUrl, Func<CancellationToken, Task<string?>>? renewUrl)
     {
         _originUrl = originUrl;
+        _renewUrl = renewUrl;
         _dir = Path.Combine(CacheRoot, Guid.NewGuid().ToString("N"));
         _http = new HttpClient(new SocketsHttpHandler
         {
@@ -125,9 +132,14 @@ public sealed class StreamCacheProxy : IDisposable
     /// Probes the server (size, type, Range support) and starts the local server.
     /// Throws if the file can't be proxied - the caller should then stream directly.
     /// </summary>
-    public static async Task<StreamCacheProxy> StartAsync(string originUrl, CancellationToken ct)
+    /// <param name="renewUrl">
+    /// Gets a fresh stream URL (signing in again if needed) when the server
+    /// rejects the current one's login token mid-playback; returns null if it can't.
+    /// </param>
+    public static async Task<StreamCacheProxy> StartAsync(string originUrl,
+        Func<CancellationToken, Task<string?>>? renewUrl, CancellationToken ct)
     {
-        var proxy = new StreamCacheProxy(originUrl);
+        var proxy = new StreamCacheProxy(originUrl, renewUrl);
         try
         {
             await proxy.InitAsync(ct);
@@ -153,6 +165,8 @@ public sealed class StreamCacheProxy : IDisposable
             Length = res.Content.Headers.ContentRange?.Length
                      ?? throw new InvalidOperationException("Server didn't report the file size.");
             if (res.Content.Headers.ContentType is { } type) _contentType = type.ToString();
+            _etag = res.Headers.ETag?.Tag;
+            _lastModified = res.Content.Headers.LastModified;
         }
         if (Length <= 0) throw new InvalidOperationException("Empty file.");
 
@@ -293,11 +307,12 @@ public sealed class StreamCacheProxy : IDisposable
     private async Task ServeRangeAsync(TcpClient client, NetworkStream stream, long start, long end, int id, CancellationToken ct)
     {
         var buffer = new byte[256 * 1024];
+        using var reader = new ChunkFileReader();
         var pos = start;
         while (pos <= end)
         {
             var want = (int)Math.Min(buffer.Length, end - pos + 1);
-            var n = await ReadAsync(client, pos, buffer, want, id, ct);
+            var n = await ReadAsync(client, reader, pos, buffer, want, id, ct);
             if (n <= 0) return; // client went away while waiting
             await stream.WriteAsync(buffer.AsMemory(0, n), ct);
             pos += n;
@@ -306,7 +321,7 @@ public sealed class StreamCacheProxy : IDisposable
 
     // Copies up to `count` bytes at `pos` into `buffer`, waiting for the
     // download to get there if needed. Returns 0 if the client disconnected.
-    private async Task<int> ReadAsync(TcpClient client, long pos, byte[] buffer, int count, int id, CancellationToken ct)
+    private async Task<int> ReadAsync(TcpClient client, ChunkFileReader reader, long pos, byte[] buffer, int count, int id, CancellationToken ct)
     {
         var chunk = (int)(pos / ChunkSize);
         var offset = (int)(pos - (long)chunk * ChunkSize);
@@ -351,7 +366,7 @@ public sealed class StreamCacheProxy : IDisposable
 
                 if (file is not null)
                 {
-                    var n = TryReadFile(file, offset, buffer, count);
+                    var n = reader.Read(file, offset, buffer, count);
                     if (n > 0)
                     {
                         lock (_gate) if (id == _newestRequestId) _stallSince = null;
@@ -390,16 +405,47 @@ public sealed class StreamCacheProxy : IDisposable
         }
     }
 
-    private static int TryReadFile(string path, int offset, byte[] buffer, int count)
+    // Reads chunk files for one VLC request, keeping the current chunk's file
+    // open between reads: a chunk is read in 8 pieces of 256 KB, and opening
+    // the file for each one (with antivirus scanning %TEMP% on every open)
+    // was needless overhead. Safe because chunk file names are never reused
+    // (each has a generation number), so an open file always holds the right
+    // data; FileShare.Delete still lets eviction delete it while it's open.
+    private sealed class ChunkFileReader : IDisposable
     {
-        try
+        private string? _path;
+        private FileStream? _file;
+
+        // Returns 0 if the file can't be read (evicted, or gone from disk).
+        public int Read(string path, int offset, byte[] buffer, int count)
         {
-            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.None);
-            fs.Seek(offset, SeekOrigin.Begin);
-            return fs.ReadAtLeast(buffer.AsSpan(0, count), count, throwOnEndOfStream: false);
+            try
+            {
+                if (_file is null || _path != path)
+                {
+                    Close();
+                    _file = new FileStream(path, FileMode.Open, FileAccess.Read,
+                        FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.None);
+                    _path = path;
+                }
+                _file.Position = offset;
+                return _file.ReadAtLeast(buffer.AsSpan(0, count), count, throwOnEndOfStream: false);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Close();
+                return 0;
+            }
         }
-        catch (IOException) { return 0; }
-        catch (UnauthorizedAccessException) { return 0; }
+
+        private void Close()
+        {
+            _file?.Dispose();
+            _file = null;
+            _path = null;
+        }
+
+        public void Dispose() => Close();
     }
 
     private static bool IsConnected(TcpClient client)
@@ -509,6 +555,7 @@ public sealed class StreamCacheProxy : IDisposable
     {
         var ct = _cts.Token;
         var failures = 0;
+        var renewedLogin = false; // a fresh URL was already tried for the current rejection
         while (!ct.IsCancellationRequested)
         {
             int next, last = -1;
@@ -546,18 +593,31 @@ public sealed class StreamCacheProxy : IDisposable
                 // once (the hysteresis check only defers far-ahead ones).
                 lock (_gate) _idle = true;
                 failures = 0;
+                if (gotData.Value) renewedLogin = false;
                 SetNetworkState(StreamNetworkState.Ok);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 break;
             }
+            catch (AuthRejectedException ex)
+            {
+                // The login token in the URL has most likely expired (e.g.
+                // after a long pause). Get a fresh URL once; if the server
+                // still refuses, it's a real refusal.
+                var url = renewedLogin ? null : await TryRenewUrlAsync(ct);
+                if (url is null)
+                {
+                    GiveUp(ex.Message);
+                    break;
+                }
+                renewedLogin = true;
+                _originUrl = url;
+                AppLog.Write("stream.log", $"{ex.Message} - signed in again, retrying with a fresh stream URL");
+            }
             catch (FatalStreamException ex)
             {
-                AppLog.Write("stream.log", $"giving up: {ex.Message}");
-                lock (_gate) _fatalError = ex.Message;
-                SetNetworkState(StreamNetworkState.Failed);
-                Pulse();
+                GiveUp(ex.Message);
                 break;
             }
             catch (Exception ex)
@@ -569,6 +629,25 @@ public sealed class StreamCacheProxy : IDisposable
                 try { await Task.Delay(delay, ct); }
                 catch (OperationCanceledException) { break; }
             }
+        }
+    }
+
+    private void GiveUp(string message)
+    {
+        AppLog.Write("stream.log", $"giving up: {message}");
+        lock (_gate) _fatalError = message;
+        SetNetworkState(StreamNetworkState.Failed);
+        Pulse();
+    }
+
+    private async Task<string?> TryRenewUrlAsync(CancellationToken ct)
+    {
+        if (_renewUrl is null) return null;
+        try { return await _renewUrl(ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            AppLog.Write("stream.log", $"couldn't renew the stream URL: {ex.GetType().Name}: {ex.Message}");
+            return null;
         }
     }
 
@@ -671,12 +750,15 @@ public sealed class StreamCacheProxy : IDisposable
             Math.Min(Length, (long)(last + 1) * ChunkSize) - 1);
         using var res = await SendWithStallCheck(req, runCts.Token, ct);
 
-        if (res.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.NotFound or HttpStatusCode.Gone)
+        if (res.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+            throw new AuthRejectedException($"Server refused the stream ({(int)res.StatusCode})");
+        if (res.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone)
             throw new FatalStreamException($"Server refused the stream ({(int)res.StatusCode}).");
         if (res.StatusCode != HttpStatusCode.PartialContent)
             throw new HttpRequestException($"Unexpected status {(int)res.StatusCode}.");
         if (res.Content.Headers.ContentRange?.From is long from && from != (long)first * ChunkSize)
             throw new HttpRequestException($"Server returned range starting at {from}, asked for {(long)first * ChunkSize}.");
+        EnsureSameFile(res);
 
         await using var body = await res.Content.ReadAsStreamAsync(ct);
         var chunk = first;
@@ -705,7 +787,13 @@ public sealed class StreamCacheProxy : IDisposable
                 if (n == 0) throw new IOException("Server closed the connection early.");
 
                 filled += n;
-                gotData.Value = true;
+                if (!gotData.Value)
+                {
+                    gotData.Value = true;
+                    // Data is flowing again: clear "reconnecting" now, not
+                    // when this (possibly minutes-long) run finishes.
+                    SetNetworkState(StreamNetworkState.Ok);
+                }
                 Interlocked.Add(ref _bytesDownloaded, n);
                 bool abandon;
                 lock (_gate)
@@ -779,6 +867,18 @@ public sealed class StreamCacheProxy : IDisposable
         {
             throw new TimeoutException($"Server didn't respond within {StallTimeout.TotalSeconds:0}s.");
         }
+    }
+
+    // Bytes from a replaced file mixed into the cache would play as garbage,
+    // so stop if the file no longer matches what the first response described.
+    // (PlayerView then reopens it, streaming directly.)
+    private void EnsureSameFile(HttpResponseMessage res)
+    {
+        var changed =
+            (_etag is not null && res.Headers.ETag?.Tag is { } etag && etag != _etag)
+            || (_lastModified is { } before && res.Content.Headers.LastModified is { } now && now != before)
+            || (res.Content.Headers.ContentRange?.Length is long length && length != Length);
+        if (changed) throw new FatalStreamException("The file was changed on the server during playback.");
     }
 
     private int FocusChunkLocked() => (int)(_focusOffset / ChunkSize);
@@ -968,6 +1068,9 @@ public sealed class StreamCacheProxy : IDisposable
     }
 
     private sealed class FatalStreamException(string message) : Exception(message);
+
+    // 401/403: probably an expired login token - worth one retry with a fresh URL.
+    private sealed class AuthRejectedException(string message) : Exception(message);
 
     private sealed class StrongBox<T> { public T? Value; }
 }

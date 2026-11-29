@@ -40,7 +40,7 @@ public partial class PlayerView : UserControl
     private readonly string _title;
     private readonly WatchProgressStore _progressStore;
     private readonly LibVLC _libVlc; // shared (PlayerEngine) - not disposed here
-    private readonly string _originUrl;
+    private readonly Func<string> _originUrl; // builds it with the current login token
     private StreamCacheProxy? _proxy;
     private readonly MediaPlayer _mediaPlayer;
     private Media _media;
@@ -72,9 +72,10 @@ public partial class PlayerView : UserControl
     public event Action? Ready;
 
     /// <param name="libVlc">The shared engine from <see cref="PlayerEngine"/>.</param>
-    /// <param name="originUrl">The server stream URL (used directly if there's no proxy).</param>
+    /// <param name="originUrl">Builds the server stream URL (used directly if there's no proxy).
+    /// Built fresh each time, so a reconnect uses the current login token.</param>
     /// <param name="proxy">Local caching proxy, owned (and disposed) by this view from now on.</param>
-    public PlayerView(FileItem file, string title, LibVLC libVlc, string originUrl, StreamCacheProxy? proxy,
+    public PlayerView(FileItem file, string title, LibVLC libVlc, Func<string> originUrl, StreamCacheProxy? proxy,
         long startMs, WatchProgressStore progressStore)
     {
         InitializeComponent();
@@ -198,7 +199,7 @@ public partial class PlayerView : UserControl
     // user had loaded are re-attached.
     private Media CreateMedia(long startMs, IReadOnlyList<string> externalSubtitles)
     {
-        var media = new Media(_libVlc, _proxy?.Url ?? _originUrl, FromType.FromLocation);
+        var media = new Media(_libVlc, _proxy?.Url ?? _originUrl(), FromType.FromLocation);
         // Software decoding (see PlayerEngine); set per-media too, belt and suspenders.
         media.AddOption(":avcodec-hw=none");
         media.AddOption($":network-caching={NetworkCachingMs}");
