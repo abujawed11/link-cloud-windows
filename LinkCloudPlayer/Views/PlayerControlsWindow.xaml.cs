@@ -54,6 +54,17 @@ public partial class PlayerControlsWindow : Window
     private long _lastSeenTime = -1;
     private bool _netIndicatorShown;
 
+    // Network stall hold (see UpdateBuffered). While VLC is starved of data
+    // its clock keeps running, so when data returns every frame is "late"
+    // and its decoder drops reference frames to catch up - a couple of
+    // seconds of smeared, over-bright garbage until the next keyframe. So a
+    // real stall pauses playback, and once data flows again it seeks back to
+    // where the picture froze: a seek restarts decoding cleanly from a keyframe.
+    private static readonly TimeSpan StallResumeCushion = TimeSpan.FromSeconds(2);
+    private bool _stallHold;            // paused by us because of a stall (not by the user)
+    private long? _resyncAtMs;          // seek here before playing on after a stall
+    private DateTime? _dataFlowingSince;
+
     // User's track choices, re-applied if the stream is reopened (PlayerView.Reconnect)
     private int? _chosenAudio;
     private int? _chosenSpu;
@@ -198,6 +209,8 @@ public partial class PlayerControlsWindow : Window
         _bufferBaseBytes = 0; // new Media, fresh statistics
         _bufferedFraction = 0;
         _reapplyTracks = true;
+        _stallHold = false;
+        _resyncAtMs = null;
     }
 
     /// <summary>PlayerView fell back from the stream cache to direct streaming.</summary>
@@ -285,6 +298,18 @@ public partial class PlayerControlsWindow : Window
             return;
         }
 
+        if (_stallHold)
+        {
+            // Pressed while held for the network: becomes an ordinary pause
+            // by the user (no auto-resume). Already paused, or about to be.
+            _stallHold = false;
+            _mediaPlayer.SetPause(true);
+            PlayPauseIcon.Data = (Geometry)FindResource("IconPlay");
+            if (flash) Flash("IconPause");
+            ShowChrome();
+            return;
+        }
+
         if (_mediaPlayer.IsPlaying)
         {
             _mediaPlayer.SetPause(true);
@@ -294,6 +319,11 @@ public partial class PlayerControlsWindow : Window
         }
         else
         {
+            if (_resyncAtMs is long resync)
+            {
+                _resyncAtMs = null;
+                SeekTo(resync);
+            }
             _mediaPlayer.SetPause(false);
             PlayPauseIcon.Data = (Geometry)FindResource("IconPause");
             if (flash) Flash("IconPlay");
@@ -307,6 +337,7 @@ public partial class PlayerControlsWindow : Window
     {
         if (_closed) return;
         if (_mediaPlayer.Length <= 0) return;
+        _resyncAtMs = null; // the user's seek restarts decoding anyway
         SeekTo(CurrentTimeMs + deltaMs);
         Flash(null, deltaMs > 0 ? "+10s" : "−10s");
         ShowChrome();
@@ -316,6 +347,7 @@ public partial class PlayerControlsWindow : Window
     {
         if (_closed) return;
         if (_mediaPlayer.Length <= 0) return;
+        _resyncAtMs = null; // the user's seek restarts decoding anyway
         SeekTo((long)(fraction * _mediaPlayer.Length));
         ShowChrome();
     }
@@ -439,6 +471,7 @@ public partial class PlayerControlsWindow : Window
 
     private void OnPaused(object? sender, EventArgs e) => OnUi(() =>
     {
+        if (_stallHold) return; // held for the network, not paused by the user
         PlayPauseIcon.Data = (Geometry)FindResource("IconPlay");
         ShowChrome();
     });
@@ -531,7 +564,33 @@ public partial class PlayerControlsWindow : Window
                     && state is VLCState.Playing or VLCState.Buffering
                     && _proxy.CurrentStall is { TotalSeconds: > 1.5 }
                     && now - _lastTimeAdvance > TimeSpan.FromSeconds(1);
-        if (stuck)
+
+        if (stuck && !_stallHold)
+        {
+            // Playback has run dry: hold it (VLC applies the pause as soon
+            // as its blocked read returns) and remember where it froze.
+            _stallHold = true;
+            _resyncAtMs = _pendingSeekMs ?? _lastSeenTime;
+            _dataFlowingSince = null;
+            _mediaPlayer.SetPause(true);
+            AppLog.Write("stream.log", $"playback stalled at {_resyncAtMs} ms - holding until data flows again");
+        }
+        if (_stallHold)
+        {
+            // Resume once the stream has been delivering again for a moment,
+            // so there's a small cushion rather than another stall a second later.
+            if (_proxy.CurrentStall is null)
+            {
+                _dataFlowingSince ??= now;
+                if (now - _dataFlowingSince >= StallResumeCushion) ResumeAfterStall();
+            }
+            else
+            {
+                _dataFlowingSince = null;
+            }
+        }
+
+        if (stuck || _stallHold)
         {
             var text = _proxy.NetworkState == StreamNetworkState.Reconnecting
                 ? "Connection lost - reconnecting..."
@@ -544,6 +603,20 @@ public partial class PlayerControlsWindow : Window
             _netIndicatorShown = false;
             SetBuffering(false);
         }
+    }
+
+    private void ResumeAfterStall()
+    {
+        _stallHold = false;
+        _lastTimeAdvance = DateTime.UtcNow; // the picture has been frozen on purpose; don't count that as a new stall
+        if (_resyncAtMs is long resync)
+        {
+            _resyncAtMs = null;
+            SeekTo(resync);
+        }
+        _mediaPlayer.SetPause(false);
+        PlayPauseIcon.Data = (Geometry)FindResource("IconPause");
+        AppLog.Write("stream.log", "data flowing again - resuming playback");
     }
 
     private static string FormatSpeed(double bytesPerSecond) =>
