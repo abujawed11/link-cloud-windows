@@ -36,6 +36,12 @@ public sealed class StreamCacheProxy : IDisposable
     private const long MaxCacheBytes = 4L * 1024 * 1024 * 1024;
     private const long MinCacheBytes = 256L * 1024 * 1024;
     private const long MaxReadAheadBytes = 512L * 1024 * 1024;
+    // Below this much read-ahead (after shrinking for a full disk) the cache
+    // is pointless; playback falls back to streaming directly.
+    private const long MinReadAheadBytes = 32L * 1024 * 1024;
+    private const int DiskFullShrinkChunks = 8;
+    // Held open (exclusively) for a session's lifetime; see CleanupStale.
+    private const string LockFileName = ".session.lock";
     private static readonly TimeSpan StallTimeout = TimeSpan.FromSeconds(20);
     private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(15);
 
@@ -48,10 +54,21 @@ public sealed class StreamCacheProxy : IDisposable
     private readonly string _dir;
     private readonly string _secret = Guid.NewGuid().ToString("N");
     private TcpListener? _listener;
+    private FileStream? _lockFile;
+    private int _disposed;
     private string _contentType = "application/octet-stream";
-    private long _cacheCapBytes;
-    private int _readAheadChunks;
     private int _chunkCount;
+
+    // ── Sizing (guarded by _gate; shrunk if the disk fills up) ──
+    private long _cacheCapBytes;
+    private int _readAheadChunks;   // high-water mark: download until this far ahead of VLC
+    private int _refillChunks;      // low-water gap: once full, resume only after VLC has used this much
+
+    // ── Downloader state (guarded by _gate) ──
+    private bool _idle;                          // read-ahead window was full; waiting for the low-water mark
+    private CancellationTokenSource? _runCts;    // the download run in progress, so a jump can interrupt it
+    private int _runChunk = -1;                  // the chunk that run is fetching
+    private bool _runJumped;                     // that run was interrupted because VLC moved elsewhere
 
     // ── Chunk state (all guarded by _gate) ──
     private string?[] _chunkFiles = [];  // path of a fully downloaded chunk, null = not cached
@@ -141,11 +158,16 @@ public sealed class StreamCacheProxy : IDisposable
         // Cache size: up to 4 GB, but never more than a quarter of the free
         // space on the temp drive.
         Directory.CreateDirectory(_dir);
+        // Marks this folder as in use, so CleanupStale (in this or another
+        // instance of the app) leaves it alone. Deleted when closed.
+        _lockFile = new FileStream(Path.Combine(_dir, LockFileName), FileMode.CreateNew, FileAccess.Write,
+            FileShare.None, 1, FileOptions.DeleteOnClose);
         var free = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(_dir))!).AvailableFreeSpace;
         _cacheCapBytes = Math.Min(MaxCacheBytes, free / 4);
         if (_cacheCapBytes < MinCacheBytes)
             throw new IOException("Not enough free disk space for the stream cache.");
         _readAheadChunks = (int)(Math.Min(MaxReadAheadBytes, _cacheCapBytes / 2) / ChunkSize);
+        _refillChunks = Math.Max(1, _readAheadChunks / 8);
 
         _chunkCount = (int)((Length + ChunkSize - 1) / ChunkSize);
         _chunkFiles = new string?[_chunkCount];
@@ -334,7 +356,24 @@ public sealed class StreamCacheProxy : IDisposable
                         lock (_gate) if (id == _newestRequestId) _stallSince = null;
                         return n;
                     }
-                    continue; // evicted in the meantime - go round again
+                    // Couldn't read it. Either we evicted it in the meantime
+                    // (the entry is already gone), or it vanished from disk
+                    // underneath us - a temp cleaner, antivirus, a disk error.
+                    // In that case forget it so it's downloaded again; looping
+                    // on the stale entry would spin a core forever.
+                    var vanished = false;
+                    lock (_gate)
+                    {
+                        if (_chunkFiles[chunk] == file)
+                        {
+                            _chunkFiles[chunk] = null;
+                            _cachedCount--;
+                            vanished = true;
+                            PulseLocked();
+                        }
+                    }
+                    if (vanished) AppLog.Write("stream.log", $"cache chunk {chunk} missing from disk, fetching it again");
+                    continue;
                 }
 
                 try { await changed.WaitAsync(TimeSpan.FromSeconds(1), ct); }
@@ -377,7 +416,23 @@ public sealed class StreamCacheProxy : IDisposable
     {
         var moved = pos / ChunkSize != _focusOffset / ChunkSize;
         _focusOffset = pos;
-        if (moved) PulseLocked();
+        if (!moved) return;
+        PulseLocked();
+
+        // If the download in progress isn't for the chunk now needed next,
+        // interrupt it straight away. Otherwise it would only notice on its
+        // next packet - up to StallTimeout on a stalled connection.
+        if (_runCts is { } run && _runChunk >= 0 && NextMissingChunkLocked() != _runChunk)
+        {
+            _runJumped = true;
+            _runCts = null;
+            // Cancel outside the lock: it runs the socket's callbacks inline.
+            ThreadPool.QueueUserWorkItem(static s =>
+            {
+                try { ((CancellationTokenSource)s!).Cancel(); }
+                catch (ObjectDisposedException) { } // the run finished first
+            }, run);
+        }
     }
 
     private static async Task<(string Method, string Path, string? Range)?> ReadRequestHeadAsync(NetworkStream stream, CancellationToken ct)
@@ -455,11 +510,19 @@ public sealed class StreamCacheProxy : IDisposable
         var failures = 0;
         while (!ct.IsCancellationRequested)
         {
-            int next;
+            int next, last = -1;
             Task changed;
             lock (_gate)
             {
                 next = NextMissingChunkLocked();
+                // Hysteresis: once the read-ahead window has been filled,
+                // don't top it up chunk by chunk (a new request per 2 MB of
+                // playback) - wait until VLC has used up _refillChunks, then
+                // fetch that whole stretch in one request. A gap close to
+                // VLC's position (a seek, a lost chunk) still starts at once.
+                if (next >= 0 && _idle && next - FocusChunkLocked() > _readAheadChunks - _refillChunks) next = -1;
+                _idle = next < 0;
+                if (next >= 0) last = RunEndLocked(next);
                 changed = _changed.Task;
             }
             if (next < 0)
@@ -474,7 +537,7 @@ public sealed class StreamCacheProxy : IDisposable
             var gotData = new StrongBox<bool>();
             try
             {
-                await DownloadRunAsync(next, gotData, ct);
+                await DownloadRunAsync(next, last, gotData, ct);
                 failures = 0;
                 SetNetworkState(StreamNetworkState.Ok);
             }
@@ -502,16 +565,59 @@ public sealed class StreamCacheProxy : IDisposable
         }
     }
 
-    // One Range request from `first` onwards, downloading chunks in order
-    // until the read-ahead window is full, an already-cached chunk is
-    // reached, or VLC's position jumps somewhere this run isn't useful for.
-    private async Task DownloadRunAsync(int first, StrongBox<bool> gotData, CancellationToken ct)
+    // One Range request for chunks first..last (a run of missing chunks),
+    // downloaded in order until done or until VLC's position jumps somewhere
+    // this run isn't useful for (SetFocus then interrupts it).
+    private async Task DownloadRunAsync(int first, int last, StrongBox<bool> gotData, CancellationToken ct)
     {
         using var runCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        lock (_gate)
+        {
+            _runCts = runCts;
+            _runChunk = first;
+            _runJumped = false;
+        }
+        try
+        {
+            await DownloadRunCoreAsync(first, last, runCts, gotData, ct);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && RunJumped())
+        {
+            // Interrupted by a jump: not an error. The fetch loop starts
+            // over from VLC's new position right away.
+            lock (_gate) _liveChunk = -1;
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                if (_runCts == runCts) _runCts = null;
+                _runChunk = -1;
+            }
+        }
+    }
+
+    private bool RunJumped()
+    {
+        lock (_gate) return _runJumped;
+    }
+
+    private async Task DownloadRunCoreAsync(int first, int last, CancellationTokenSource runCts, StrongBox<bool> gotData, CancellationToken ct)
+    {
         runCts.CancelAfter(StallTimeout);
 
-        using var req = new HttpRequestMessage(HttpMethod.Get, _originUrl);
-        req.Headers.Range = new RangeHeaderValue((long)first * ChunkSize, null);
+        // A bounded range: when the run completes, the response has been read
+        // to its end, so the connection goes back to the pool for the next run
+        // (an open-ended one would have to be torn down and re-established).
+        using var req = new HttpRequestMessage(HttpMethod.Get, _originUrl)
+        {
+            // HTTP/2 if the server offers it: abandoning a run after a seek
+            // then resets one stream rather than dropping the connection.
+            Version = HttpVersion.Version20,
+            VersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
+        };
+        req.Headers.Range = new RangeHeaderValue((long)first * ChunkSize,
+            Math.Min(Length, (long)(last + 1) * ChunkSize) - 1);
         using var res = await SendWithStallCheck(req, runCts.Token, ct);
 
         if (res.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.NotFound or HttpStatusCode.Gone)
@@ -541,7 +647,7 @@ public sealed class StreamCacheProxy : IDisposable
                 {
                     n = await body.ReadAsync(_liveBuffer.AsMemory(filled, length - filled), runCts.Token);
                 }
-                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested && !RunJumped())
                 {
                     throw new TimeoutException($"No data from the server for {StallTimeout.TotalSeconds:0}s.");
                 }
@@ -563,19 +669,31 @@ public sealed class StreamCacheProxy : IDisposable
 
             Directory.CreateDirectory(_dir); // in case a cleanup elsewhere removed it
             var path = Path.Combine(_dir, $"{chunk}_{Interlocked.Increment(ref _fileGeneration)}.bin");
-            await using (var fs = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 1, FileOptions.Asynchronous))
+            try
+            {
+                await using var fs = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 1, FileOptions.Asynchronous);
                 await fs.WriteAsync(_liveBuffer.AsMemory(0, length), ct);
+            }
+            catch (IOException ex) when (IsDiskFull(ex))
+            {
+                TryDeleteFile(path);
+                ShrinkForFullDisk(); // throws FatalStreamException if too little room is left
+                return;              // the fetch loop retries with the smaller cache
+            }
 
             bool keepGoing;
+            var evicted = new List<string>();
             lock (_gate)
             {
                 _chunkFiles[chunk] = path;
                 _cachedCount++;
                 _lastUse[chunk] = ++_useClock;
                 _liveChunk = -1;
-                EvictLocked();
-                keepGoing = NextMissingChunkLocked() == chunk + 1;
+                EvictLocked(evicted);
+                keepGoing = chunk < last && NextMissingChunkLocked() == chunk + 1;
+                if (keepGoing) _runChunk = chunk + 1;
             }
+            DeleteFiles(evicted);
             Pulse();
             if (!keepGoing) return;
             chunk++;
@@ -588,10 +706,51 @@ public sealed class StreamCacheProxy : IDisposable
         {
             return await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, runToken);
         }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && !RunJumped())
         {
             throw new TimeoutException($"Server didn't respond within {StallTimeout.TotalSeconds:0}s.");
         }
+    }
+
+    private int FocusChunkLocked() => (int)(_focusOffset / ChunkSize);
+
+    // Last chunk of the run of missing chunks starting at `first`, within the
+    // read-ahead window (so one request covers exactly what's needed).
+    private int RunEndLocked(int first)
+    {
+        var windowEnd = Math.Min(_chunkCount - 1, FocusChunkLocked() + _readAheadChunks);
+        var end = first;
+        while (end < windowEnd && _chunkFiles[end + 1] is null) end++;
+        return end;
+    }
+
+    private static bool IsDiskFull(IOException ex) =>
+        ex.HResult is unchecked((int)0x80070070)   // ERROR_DISK_FULL
+                   or unchecked((int)0x80070027);  // ERROR_HANDLE_DISK_FULL
+
+    // The disk filled up (something else used the space since the cache cap
+    // was worked out at start). Shrink the cache to below what it holds now
+    // and evict, so the next write has room; give up - and let playback fall
+    // back to streaming directly - once the read-ahead would be too small to
+    // be worth it. Each call shrinks the read-ahead, so this always ends.
+    private void ShrinkForFullDisk()
+    {
+        var evicted = new List<string>();
+        long cap;
+        int readAhead;
+        lock (_gate)
+        {
+            _cacheCapBytes = Math.Max(0, (long)(_cachedCount - DiskFullShrinkChunks) * ChunkSize);
+            _readAheadChunks = (int)Math.Max(0, Math.Min(_readAheadChunks - DiskFullShrinkChunks, _cacheCapBytes / 2 / ChunkSize));
+            _refillChunks = Math.Max(1, _readAheadChunks / 8);
+            cap = _cacheCapBytes;
+            readAhead = _readAheadChunks;
+            EvictLocked(evicted);
+        }
+        DeleteFiles(evicted);
+        AppLog.Write("stream.log", $"disk full: cache shrunk to {cap / (1024 * 1024)} MB, read-ahead {(long)readAhead * ChunkSize / (1024 * 1024)} MB");
+        if ((long)readAhead * ChunkSize < MinReadAheadBytes)
+            throw new FatalStreamException("Not enough free disk space left for the stream cache.");
     }
 
     // First chunk not yet cached from VLC's position to the end of the read-ahead window, or -1.
@@ -605,8 +764,10 @@ public sealed class StreamCacheProxy : IDisposable
     }
 
     // Drops least-recently-used chunks outside the protected window around
-    // VLC's position until the cache is back under its cap.
-    private void EvictLocked()
+    // VLC's position until the cache is back under its cap. Only collects the
+    // files: the caller deletes them after releasing _gate, so a slow delete
+    // (antivirus) never holds up readers or the UI thread's GetCachedRanges.
+    private void EvictLocked(List<string> toDelete)
     {
         var focus = (int)(_focusOffset / ChunkSize);
         int protectFrom = focus - 2, protectTo = focus + _readAheadChunks;
@@ -623,8 +784,19 @@ public sealed class StreamCacheProxy : IDisposable
             var path = _chunkFiles[victim]!;
             _chunkFiles[victim] = null;
             _cachedCount--;
-            try { File.Delete(path); } catch { /* reader still has it open - removed when it closes */ }
+            toDelete.Add(path);
         }
+    }
+
+    private static void DeleteFiles(List<string> paths)
+    {
+        foreach (var path in paths) TryDeleteFile(path);
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try { File.Delete(path); }
+        catch { /* a reader still has it open (FileShare.Delete) - removed when it closes */ }
     }
 
     private int ChunkLength(int chunk) =>
@@ -653,24 +825,27 @@ public sealed class StreamCacheProxy : IDisposable
 
     // ───────────────────────── Cleanup ─────────────────────────
 
+    // Called from the UI thread (closing the player), so all the work happens
+    // on the thread pool: cancelling runs the network code's callbacks
+    // inline, and deleting the cache means deleting up to ~2000 chunk files -
+    // either would freeze the UI for a moment if done here.
     public void Dispose()
     {
-        if (_cts.IsCancellationRequested) return;
-        _cts.Cancel();
-        try { _listener?.Stop(); } catch { }
-        Pulse();
-        _http.Dispose();
-        // Right away (VLC is already stopped, so usually nothing is open)...
-        if (TryDeleteDir(_dir)) return;
-        // ...otherwise once in-flight reads/writes have noticed the cancellation.
-        // Anything still left (app exited first) is removed by CleanupStale on the next launch.
-        var dir = _dir;
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         _ = Task.Run(async () =>
         {
+            _cts.Cancel();
+            try { _listener?.Stop(); } catch { }
+            Pulse();
+            _http.Dispose();
+            _lockFile?.Dispose();
+            // Retried while in-flight reads/writes notice the cancellation.
+            // Anything still left (app exited first) is removed by
+            // CleanupStale on the next launch.
             for (var attempt = 0; attempt < 10; attempt++)
             {
+                if (TryDeleteDir(_dir)) return;
                 await Task.Delay(500);
-                if (TryDeleteDir(dir)) return;
             }
         });
     }
@@ -693,10 +868,34 @@ public sealed class StreamCacheProxy : IDisposable
             if (!Directory.Exists(CacheRoot)) return;
             foreach (var dir in Directory.GetDirectories(CacheRoot))
             {
-                try { Directory.Delete(dir, recursive: true); } catch { /* in use by another instance */ }
+                if (IsLiveSession(dir)) continue;
+                try { Directory.Delete(dir, recursive: true); } catch { /* best-effort */ }
             }
         }
         catch { /* best-effort */ }
+    }
+
+    // A running session (in this or another instance of the app) holds its
+    // lock file open exclusively. Without this check, starting a second
+    // instance deleted the first one's chunk files mid-playback.
+    private static bool IsLiveSession(string dir)
+    {
+        try
+        {
+            using (new FileStream(Path.Combine(dir, LockFileName), FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+            return false; // nobody holds it: that session ended without cleaning up
+        }
+        catch (FileNotFoundException)
+        {
+            // No lock file: a session that's starting this very moment (folder
+            // created, lock not yet), or one from an older build. Only the
+            // latter can be old.
+            try { return DateTime.UtcNow - Directory.GetCreationTimeUtc(dir) < TimeSpan.FromMinutes(2); }
+            catch { return true; }
+        }
+        catch (DirectoryNotFoundException) { return false; }
+        catch (IOException) { return true; }                 // sharing violation: held open by a live session
+        catch (UnauthorizedAccessException) { return true; } // being deleted, or not ours to touch
     }
 
     private sealed class FatalStreamException(string message) : Exception(message);
