@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Http;
@@ -538,6 +539,12 @@ public sealed class StreamCacheProxy : IDisposable
             try
             {
                 await DownloadRunAsync(next, last, gotData, ct);
+                // Treat the window as full again after every run: the window
+                // end moves on while a refill downloads, and topping up those
+                // last chunk or two straight away meant a tiny extra request
+                // after each refill. Gaps near VLC's position still start at
+                // once (the hysteresis check only defers far-ahead ones).
+                lock (_gate) _idle = true;
                 failures = 0;
                 SetNetworkState(StreamNetworkState.Ok);
             }
@@ -571,21 +578,27 @@ public sealed class StreamCacheProxy : IDisposable
     private async Task DownloadRunAsync(int first, int last, StrongBox<bool> gotData, CancellationToken ct)
     {
         using var runCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var stats = new RunStats();
+        var clock = Stopwatch.StartNew();
+        var bytesAtStart = BytesDownloaded;
+        int aheadChunks;
         lock (_gate)
         {
             _runCts = runCts;
             _runChunk = first;
             _runJumped = false;
+            aheadChunks = CachedAheadChunksLocked();
         }
         try
         {
-            await DownloadRunCoreAsync(first, last, runCts, gotData, ct);
+            await DownloadRunCoreAsync(first, last, runCts, gotData, stats, ct);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested && RunJumped())
         {
             // Interrupted by a jump: not an error. The fetch loop starts
             // over from VLC's new position right away.
             lock (_gate) _liveChunk = -1;
+            stats.End = "interrupted (VLC jumped elsewhere)";
         }
         finally
         {
@@ -594,7 +607,44 @@ public sealed class StreamCacheProxy : IDisposable
                 if (_runCts == runCts) _runCts = null;
                 _runChunk = -1;
             }
+            LogRun(first, last, aheadChunks, stats, BytesDownloaded - bytesAtStart, clock.Elapsed,
+                stats.End ?? (ct.IsCancellationRequested ? "cancelled (player closed)" : "failed (see next line)"));
         }
+    }
+
+    // One line per download run, so the read-ahead behaviour can be checked
+    // from stream.log: once the window is full, a run should start only about
+    // every _refillChunks of playback and fetch about that much.
+    private void LogRun(int first, int last, int aheadChunks, RunStats stats, long bytes, TimeSpan elapsed, string end)
+    {
+        var seconds = Math.Max(elapsed.TotalSeconds, 0.001);
+        AppLog.Write("stream.log",
+            $"download chunks {first}-{last} ({FormatBytes((long)(last - first + 1) * ChunkSize)} asked, " +
+            $"at {FormatBytes((long)first * ChunkSize)} of {FormatBytes(Length)}, " +
+            $"{FormatBytes((long)aheadChunks * ChunkSize)} already buffered ahead): " +
+            $"saved {stats.ChunksDone} chunks, received {FormatBytes(bytes)} in {seconds:0.0}s " +
+            $"({FormatBytes((long)(bytes / seconds))}/s) - {end}");
+    }
+
+    private static string FormatBytes(long bytes) => bytes switch
+    {
+        >= 1L << 30 => $"{bytes / (double)(1L << 30):0.00} GB",
+        >= 1L << 20 => $"{bytes / (double)(1L << 20):0.0} MB",
+        _ => $"{bytes / 1024.0:0} KB",
+    };
+
+    // Chunks cached contiguously from VLC's position onwards.
+    private int CachedAheadChunksLocked()
+    {
+        var count = 0;
+        for (var i = FocusChunkLocked(); i < _chunkCount && _chunkFiles[i] is not null; i++) count++;
+        return count;
+    }
+
+    private sealed class RunStats
+    {
+        public int ChunksDone;
+        public string? End; // why the run ended; null = it threw
     }
 
     private bool RunJumped()
@@ -602,7 +652,8 @@ public sealed class StreamCacheProxy : IDisposable
         lock (_gate) return _runJumped;
     }
 
-    private async Task DownloadRunCoreAsync(int first, int last, CancellationTokenSource runCts, StrongBox<bool> gotData, CancellationToken ct)
+    private async Task DownloadRunCoreAsync(int first, int last, CancellationTokenSource runCts, StrongBox<bool> gotData,
+        RunStats stats, CancellationToken ct)
     {
         runCts.CancelAfter(StallTimeout);
 
@@ -664,8 +715,20 @@ public sealed class StreamCacheProxy : IDisposable
                     if (abandon) _liveChunk = -1;
                 }
                 Pulse();
-                if (abandon) return;
+                if (abandon)
+                {
+                    stats.End = "abandoned mid-chunk (VLC moved elsewhere)";
+                    return;
+                }
             }
+
+            // All of this chunk is in memory (readable as the live chunk), so
+            // the run is now effectively on the next one. Without this, VLC
+            // reading on into the next chunk while this one is still being
+            // written to disk looked like a jump away from the run, which
+            // interrupted it - a new request for every 2 MB while playback
+            // was catching up with the download (at start and after seeks).
+            if (chunk < last) lock (_gate) _runChunk = chunk + 1;
 
             Directory.CreateDirectory(_dir); // in case a cleanup elsewhere removed it
             var path = Path.Combine(_dir, $"{chunk}_{Interlocked.Increment(ref _fileGeneration)}.bin");
@@ -678,6 +741,7 @@ public sealed class StreamCacheProxy : IDisposable
             {
                 TryDeleteFile(path);
                 ShrinkForFullDisk(); // throws FatalStreamException if too little room is left
+                stats.End = "disk full, cache shrunk";
                 return;              // the fetch loop retries with the smaller cache
             }
 
@@ -693,9 +757,14 @@ public sealed class StreamCacheProxy : IDisposable
                 keepGoing = chunk < last && NextMissingChunkLocked() == chunk + 1;
                 if (keepGoing) _runChunk = chunk + 1;
             }
+            stats.ChunksDone++;
             DeleteFiles(evicted);
             Pulse();
-            if (!keepGoing) return;
+            if (!keepGoing)
+            {
+                stats.End = chunk == last ? "complete" : "stopped early (VLC moved elsewhere)";
+                return;
+            }
             chunk++;
         }
     }
