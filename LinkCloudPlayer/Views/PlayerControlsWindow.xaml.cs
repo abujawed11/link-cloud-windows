@@ -13,8 +13,8 @@ namespace LinkCloudPlayer.Views;
 
 // A separate, borderless window overlaid on top of PlayerView's video
 // surface, spanning its ENTIRE area (not just a bottom bar). Necessary
-// because LibVLCSharp's VideoView hosts a native child window (HwndHost) for
-// rendering, and a child HWND both paints over AND captures mouse input
+// because the video is rendered into a native child window (VideoSurface, an HwndHost), and
+// a child HWND both paints over AND captures mouse input
 // ahead of ordinary WPF siblings in the same window ("airspace") - any WPF
 // control placed directly in PlayerView would be invisible and
 // unclickable. PlayerView keeps this window positioned over its

@@ -95,15 +95,14 @@ public partial class PlayerView : UserControl
             EnableMouseInput = false,
             EnableKeyInput = false,
         };
-        VlcVideoView.MediaPlayer = _mediaPlayer;
         _mediaPlayer.EncounteredError += OnEncounteredError;
         _mediaPlayer.EndReached += OnEndReached;
         _mediaPlayer.TimeChanged += OnTimeChanged;
 
         // Kept alive (not disposed right after Play) so its read statistics
         // can drive the buffered-range estimate when there's no proxy.
+        // Played in OnLoaded, once the video surface's window exists.
         _media = CreateMedia(startMs, []);
-        _mediaPlayer.Play(_media);
 
         _progressTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
         _progressTimer.Tick += (_, _) => SaveProgress();
@@ -144,6 +143,11 @@ public partial class PlayerView : UserControl
         PositionControls();
         _progressTimer.Start();
         if (_pendingError is not null) _controls.ShowError(_pendingError);
+
+        // The surface's native window exists once this view is loaded. Set it
+        // before Play, so libvlc never opens a video window of its own.
+        _mediaPlayer.Hwnd = VideoSurface.Handle;
+        _mediaPlayer.Play(_media);
     }
 
     private void RaiseReady()
@@ -439,8 +443,9 @@ public partial class PlayerView : UserControl
         _mediaPlayer.EndReached -= OnEndReached;
         _mediaPlayer.TimeChanged -= OnTimeChanged;
         _mediaPlayer.Stop();
-        VlcVideoView.MediaPlayer = null;
+        _mediaPlayer.Hwnd = IntPtr.Zero;
         _mediaPlayer.Dispose();
+        VideoSurface.Dispose();
         _media.Dispose();
         // Stopped first, so VLC isn't mid-read when the local server goes away.
         _proxy?.Dispose();
