@@ -47,6 +47,13 @@ public class WatchProgressStore
         Save();
     }
 
+    /// <summary>Puts back an entry exactly as it was (used by Undo), keeping its original timestamp.</summary>
+    public void Restore(int fileId, WatchProgress progress)
+    {
+        _items[fileId] = progress;
+        Save();
+    }
+
     public void Remove(int fileId)
     {
         if (_items.Remove(fileId)) Save();

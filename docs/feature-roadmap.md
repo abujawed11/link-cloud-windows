@@ -270,11 +270,14 @@ the first account's history.
 Each phase ships on its own and leaves the app fully working.
 
 ### Phase 0 — Foundations
-- [ ] Icon font resource + `IconButton` style.
-- [ ] Dark `ContextMenu` / `MenuItem` styles (icons, submenus, danger item).
-- [ ] `ToastHost` and `DialogHost`.
-- [ ] Hover **"⋯" button** on poster cards and Continue Watching tiles.
-- [ ] `LibraryStore` holds the files; views bind to it.
+- [x] Icon font resource + `IconButton` style. (`Themes/Controls.xaml`, glyph constants in `Views/Controls/Glyphs.cs`)
+- [x] Dark `ContextMenu` / `MenuItem` styles (icons, submenus, danger item). Menus are built in code with `Views/Controls/MenuBuilder.cs`.
+- [x] `ToastHost` and `DialogHost`. (`Views/Controls/`, hosted in `MainWindow.xaml`; dialogs: `ShowAsync` / `ConfirmAsync` / `PromptAsync`; toasts support an action button and a progress bar)
+- [x] Hover **"⋯" button** on poster cards and Continue Watching tiles.
+- [x] `LibraryStore` holds the files; views bind to it. (`Services/LibraryStore.cs`)
+
+Debug builds have a *Developer* submenu on the card menu with test toasts and dialogs.
+Known limit: while a video plays, its native video surface draws over the toast and dialog hosts.
 
 **Done when:** right-click and "⋯" open the same styled menu on both card types, and a test toast and dialog render correctly.
 

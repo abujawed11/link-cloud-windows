@@ -18,6 +18,7 @@ public partial class MainWindow : Window
     private ApiClient? _apiClient;
     private LibraryView? _library;
     private MediaInfoService? _mediaInfo;
+    private LibraryStore? _store;
     private readonly WatchProgressStore _progress = new();
     private CancellationTokenSource? _openCts;
 
@@ -41,12 +42,16 @@ public partial class MainWindow : Window
         _apiClient = apiClient;
         _mediaInfo?.Dispose();
         _mediaInfo = new MediaInfoService(apiClient.BuildStreamUrl);
+        _store?.Dispose();
+        _store = new LibraryStore(apiClient, _mediaInfo, _progress);
 
-        _library = new LibraryView(apiClient, user, _mediaInfo, _progress);
+        _library = new LibraryView(user, _store, Toasts, Dialogs);
         _library.PlayRequested += OpenPlayer;
         _library.LoggedOut += () =>
         {
             CredentialStore.Clear();
+            _store?.Dispose();
+            _store = null;
             _mediaInfo?.Dispose();
             _mediaInfo = null;
             _library = null;

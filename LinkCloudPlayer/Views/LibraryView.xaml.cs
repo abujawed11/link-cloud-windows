@@ -1,4 +1,3 @@
-using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
@@ -6,15 +5,15 @@ using System.Windows.Data;
 using System.Windows.Input;
 using LinkCloudPlayer.Models;
 using LinkCloudPlayer.Services;
+using LinkCloudPlayer.Views.Controls;
 
 namespace LinkCloudPlayer.Views;
 
 public partial class LibraryView : UserControl
 {
-    private readonly ApiClient _apiClient;
-    private readonly MediaInfoService _mediaInfo;
-    private readonly WatchProgressStore _progress;
-    private readonly ObservableCollection<FileCard> _cards = [];
+    private readonly LibraryStore _store;
+    private readonly ToastHost _toasts;
+    private readonly DialogHost _dialogs;
     private readonly ICollectionView _libraryView;
     private FileCard? _heroCard;
     private FileCard? _resumeCard;
@@ -25,20 +24,21 @@ public partial class LibraryView : UserControl
     public event Action<FileItem, string, long>? PlayRequested;
     public event Action? LoggedOut;
 
-    public LibraryView(ApiClient apiClient, User user, MediaInfoService mediaInfo, WatchProgressStore progress)
+    public LibraryView(User user, LibraryStore store, ToastHost toasts, DialogHost dialogs)
     {
         InitializeComponent();
-        _apiClient = apiClient;
-        _mediaInfo = mediaInfo;
-        _progress = progress;
+        _store = store;
+        _toasts = toasts;
+        _dialogs = dialogs;
         UserEmailText.Text = user.Email;
         AvatarText.Text = user.Email.Length > 0 ? user.Email[..1].ToUpperInvariant() : "?";
 
-        _libraryView = new CollectionViewSource { Source = _cards }.View;
+        _libraryView = new CollectionViewSource { Source = _store.Cards }.View;
         _libraryView.Filter = MatchesSearch;
         LibraryList.ItemsSource = _libraryView;
 
-        _mediaInfo.InfoReady += OnInfoReady;
+        _store.Changed += RebuildSections;
+        _store.CardUpdated += OnCardUpdated;
 
         Loaded += async (_, _) =>
         {
@@ -57,17 +57,7 @@ public partial class LibraryView : UserControl
         HideError();
         try
         {
-            var files = await _apiClient.GetFilesAsync();
-            _cards.Clear();
-            foreach (var file in files.OrderByDescending(f => f.CreatedAt))
-            {
-                var card = new FileCard(file) { Progress = _progress.Get(file.Id) };
-                var info = _mediaInfo.GetCached(file);
-                if (info is not null) ApplyInfo(card, info);
-                if (card.IsPlayable && MediaInfoService.NeedsGeneration(info)) _mediaInfo.Enqueue(file);
-                _cards.Add(card);
-            }
-            RebuildSections();
+            await _store.RefreshAsync(); // raises Changed -> RebuildSections
         }
         catch (Exception ex)
         {
@@ -75,25 +65,15 @@ public partial class LibraryView : UserControl
         }
     }
 
-    private static void ApplyInfo(FileCard card, MediaInfo info)
+    private void OnCardUpdated(FileCard card)
     {
-        card.Info = info;
-        card.Thumbnail = MediaInfoService.LoadImage(info.ThumbnailPath);
-    }
-
-    private void OnInfoReady(int fileId, MediaInfo info)
-    {
-        var card = _cards.FirstOrDefault(c => c.File.Id == fileId);
-        if (card is null) return;
-        ApplyInfo(card, info);
         if (ReferenceEquals(card, _heroCard)) ShowHero(card);
     }
 
     /// <summary>Called by MainWindow when the user comes back from the player.</summary>
     public void OnReturnedFromPlayer()
     {
-        foreach (var card in _cards) card.Progress = _progress.Get(card.File.Id);
-        RebuildSections();
+        _store.ReloadProgress(); // raises Changed -> RebuildSections
         // Restore the scroll position once layout has run again.
         Dispatcher.BeginInvoke(() => MainScroll.ScrollToVerticalOffset(_savedScrollOffset),
             System.Windows.Threading.DispatcherPriority.Loaded);
@@ -103,14 +83,11 @@ public partial class LibraryView : UserControl
     {
         var searching = SearchBox.Text.Trim().Length > 0;
 
-        var continueCards = _cards
-            .Where(c => c.HasProgress)
-            .OrderByDescending(c => c.Progress!.UpdatedAt)
-            .ToList();
+        var continueCards = _store.ContinueWatching.ToList();
         ContinueList.ItemsSource = continueCards;
         ContinueSection.Visibility = !searching && continueCards.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
 
-        _heroCard = continueCards.FirstOrDefault() ?? _cards.FirstOrDefault(c => c.File.IsVideo);
+        _heroCard = continueCards.FirstOrDefault() ?? _store.Cards.FirstOrDefault(c => c.File.IsVideo);
         if (!searching && _heroCard is not null) ShowHero(_heroCard);
         else Hero.Visibility = Visibility.Collapsed;
 
@@ -200,18 +177,106 @@ public partial class LibraryView : UserControl
         if (_heroCard is not null) Play(_heroCard, 0);
     }
 
-    private void OnMenuPlayFromStart(object sender, RoutedEventArgs e)
+    // ───────────────────────── Card menu ─────────────────────────
+    // Right-click and the hover "⋯" button open the same menu.
+
+    private void OnCardRightClick(object sender, MouseButtonEventArgs e)
     {
-        if ((sender as FrameworkElement)?.DataContext is FileCard card && card.IsPlayable) Play(card, 0);
+        if (sender is not FrameworkElement fe || fe.DataContext is not FileCard card) return;
+        e.Handled = true;
+        MenuBuilder.OpenAtPointer(BuildCardMenu(card), fe);
     }
 
-    private void OnMenuRemoveProgress(object sender, RoutedEventArgs e)
+    private void OnCardMoreClick(object sender, RoutedEventArgs e)
     {
-        if ((sender as FrameworkElement)?.DataContext is not FileCard card) return;
-        _progress.Remove(card.File.Id);
-        card.Progress = null;
-        RebuildSections();
+        if (sender is not FrameworkElement fe || fe.DataContext is not FileCard card) return;
+        e.Handled = true; // don't also count as a click on the card
+        MenuBuilder.OpenBelow(BuildCardMenu(card), fe);
     }
+
+    // Order follows feature-roadmap.md (Phase 1); items appear as their phases ship.
+    private ContextMenu BuildCardMenu(FileCard card)
+    {
+        var menu = new MenuBuilder();
+        if (card.IsPlayable)
+        {
+            if (card.HasProgress)
+            {
+                menu.Item(Glyphs.Play, card.ResumeLabel, () => Play(card, card.ResumePositionMs));
+                menu.Item(Glyphs.PlayFromStart, "Play from beginning", () => Play(card, 0));
+            }
+            else
+            {
+                menu.Item(Glyphs.Play, "Play", () => Play(card, 0));
+            }
+        }
+        menu.Separator();
+        if (card.HasProgress)
+            menu.Item(Glyphs.Close, "Remove from Continue Watching", () => RemoveFromContinueWatching(card));
+#if DEBUG
+        menu.Separator();
+        menu.Submenu(Glyphs.Settings, "Developer", sub => sub
+            .Item(Glyphs.Info, "Test toast", ShowTestToast)
+            .Item(Glyphs.Download, "Test progress toast", ShowTestProgressToast)
+            .Item(Glyphs.Info, "Test dialog", () => _ = ShowTestDialogAsync(card))
+            .Item(Glyphs.Rename, "Test prompt", () => _ = ShowTestPromptAsync(card))
+            .Item(Glyphs.Delete, "Test danger item", ShowTestToast, "Del", danger: true));
+#endif
+        return menu.Build();
+    }
+
+    private void RemoveFromContinueWatching(FileCard card)
+    {
+        var removed = _store.RemoveProgress(card);
+        if (removed is null) return;
+        _toasts.Show($"Removed \"{card.DisplayTitle}\" from Continue Watching", Glyphs.Check, "Undo",
+            () => _store.RestoreProgress(card, removed));
+    }
+
+#if DEBUG
+    // Phase 0 check: "a test toast and dialog render correctly". Debug builds only.
+
+    private void ShowTestToast() =>
+        _toasts.Show("Link copied to clipboard", Glyphs.Link);
+
+    private void ShowTestProgressToast()
+    {
+        var toast = _toasts.Show("Downloading… 0%", Glyphs.Download, duration: Timeout.InfiniteTimeSpan);
+        toast.Progress = 0;
+        var timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(80) };
+        timer.Tick += (_, _) =>
+        {
+            if (toast.IsClosed) { timer.Stop(); return; }
+            var p = Math.Min(1, (toast.Progress ?? 0) + 0.02);
+            toast.Progress = p;
+            toast.Message = $"Downloading… {p:P0}";
+            if (p >= 1)
+            {
+                timer.Stop();
+                toast.Message = "Download complete";
+                toast.Progress = null;
+                toast.CloseAfter(ToastHost.DefaultDuration);
+            }
+        };
+        timer.Start();
+    }
+
+    private async Task ShowTestDialogAsync(FileCard card)
+    {
+        var ok = await _dialogs.ConfirmAsync(
+            $"Delete \"{card.DisplayTitle}\"?",
+            $"{card.File.SizeLabel}. Moves to Trash. Permanently deleted after 30 days. (Test only — nothing is deleted.)",
+            "Move to Trash", danger: true, image: card.Thumbnail);
+        _toasts.Show(ok ? "Confirmed (test)" : "Cancelled (test)", Glyphs.Info);
+    }
+
+    private async Task ShowTestPromptAsync(FileCard card)
+    {
+        var name = await _dialogs.PromptAsync("Rename", "Shown in the library and used for downloads. (Test only.)",
+            card.DisplayTitle, validate: t => t.Length > 200 ? "That name is too long." : null);
+        if (name is not null) _toasts.Show($"New name would be \"{name}\" (test)", Glyphs.Rename);
+    }
+#endif
 
     // ───────────────────────── Resume prompt ─────────────────────────
 
@@ -269,7 +334,8 @@ public partial class LibraryView : UserControl
 
     private void OnLogoutClick(object sender, RoutedEventArgs e)
     {
-        _mediaInfo.InfoReady -= OnInfoReady;
+        _store.Changed -= RebuildSections;
+        _store.CardUpdated -= OnCardUpdated;
         LoggedOut?.Invoke();
     }
 

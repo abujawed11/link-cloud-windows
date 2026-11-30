@@ -92,17 +92,11 @@
             <Setter Property="Margin" Value="0,0,0,14" />
         </Style>
 
-        <ContextMenu x:Key="CardMenu" Background="#1F1F1F" Foreground="White" BorderBrush="#333">
-            <MenuItem Header="Play from beginning" Click="OnMenuPlayFromStart" />
-            <MenuItem Header="Remove from Continue Watching" Click="OnMenuRemoveProgress"
-                      Visibility="{Binding HasProgress, Converter={StaticResource BoolToVis}}" />
-        </ContextMenu>
-
         <!-- One poster tile -->
         <DataTemplate x:Key="CardTemplate">
             <Border x:Name="Card" Width="300" Margin="0,0,18,30" Background="#01000000" Cursor="Hand"
                     RenderTransformOrigin="0.5,0.3" MouseLeftButtonUp="OnCardClick"
-                    ContextMenu="{StaticResource CardMenu}" ToolTip="{Binding File.OriginalName}">
+                    MouseRightButtonUp="OnCardRightClick" ToolTip="{Binding File.OriginalName}">
                 <Border.RenderTransform>
                     <ScaleTransform x:Name="CardScale" />
                 </Border.RenderTransform>
@@ -161,6 +155,10 @@
                             <Border Grid.ColumnSpan="2" Background="#80808080" CornerRadius="2" />
                             <Border Grid.Column="0" Background="{StaticResource AccentBrush}" CornerRadius="2" />
                         </Grid>
+                        <!-- "⋯" menu button, shown on hover -->
+                        <Button x:Name="MoreButton" Style="{StaticResource CardMoreButton}" Click="OnCardMoreClick"
+                                HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,8,8,0"
+                                Visibility="Hidden" />
                     </Grid>
                     <TextBlock Text="{Binding DisplayTitle}" FontSize="15" FontWeight="SemiBold" Margin="2,10,2,3"
                                TextTrimming="CharacterEllipsis" />
@@ -172,6 +170,7 @@
             </Border>
             <DataTemplate.Triggers>
                 <Trigger SourceName="Card" Property="IsMouseOver" Value="True">
+                    <Setter TargetName="MoreButton" Property="Visibility" Value="Visible" />
                     <Trigger.EnterActions>
                         <BeginStoryboard>
                             <Storyboard>
@@ -198,7 +197,7 @@
         <DataTemplate x:Key="ContinueCardTemplate">
             <Border x:Name="Tile" Width="340" Height="84" Margin="0,0,14,14" CornerRadius="6"
                     Background="#1C1C1C" BorderBrush="#26FFFFFF" BorderThickness="1" Cursor="Hand"
-                    MouseLeftButtonUp="OnCardClick" ContextMenu="{StaticResource CardMenu}"
+                    MouseLeftButtonUp="OnCardClick" MouseRightButtonUp="OnCardRightClick"
                     ToolTip="{Binding File.OriginalName}">
                 <Grid>
                     <Grid.ColumnDefinitions>
@@ -240,6 +239,11 @@
                             <Border Grid.ColumnSpan="2" Background="#80505050" />
                             <Border Grid.Column="0" Background="{StaticResource AccentBrush}" />
                         </Grid>
+                        <!-- "⋯" menu button, shown on hover -->
+                        <Button x:Name="TileMoreButton" Style="{StaticResource CardMoreButton}" Click="OnCardMoreClick"
+                                Width="26" Height="26" FontSize="13"
+                                HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,5,5,0"
+                                Visibility="Hidden" />
                     </Grid>
 
                     <!-- Details -->
@@ -259,6 +263,7 @@
                     <Setter TargetName="TileShade" Property="Background" Value="#00000000" />
                     <Setter TargetName="TilePlay" Property="Background" Value="#F2FFFFFF" />
                     <Setter TargetName="TilePlayIcon" Property="Fill" Value="Black" />
+                    <Setter TargetName="TileMoreButton" Property="Visibility" Value="Visible" />
                 </Trigger>
             </DataTemplate.Triggers>
         </DataTemplate>
