@@ -54,10 +54,7 @@ public sealed class LibraryStore : IDisposable
         _byId.Clear();
         foreach (var file in files.OrderByDescending(f => f.CreatedAt))
         {
-            var card = new FileCard(file) { Progress = _progress.Get(file.Id) };
-            var info = _mediaInfo.GetCached(file);
-            if (info is not null) ApplyInfo(card, info);
-            if (card.IsPlayable && MediaInfoService.NeedsGeneration(info)) _mediaInfo.Enqueue(file);
+            var card = CreateCard(file);
             Cards.Add(card);
             _byId[file.Id] = card;
         }
@@ -87,6 +84,106 @@ public sealed class LibraryStore : IDisposable
         _progress.Restore(card.File.Id, progress);
         card.Progress = progress;
         Changed?.Invoke();
+    }
+
+    public ApiClient Api => _api;
+
+    /// <summary>Cached thumbnail for any file, including ones not in the library (Trash).</summary>
+    public System.Windows.Media.ImageSource? ThumbnailFor(FileItem file) =>
+        _byId.TryGetValue(file.Id, out var card) && card.Thumbnail is not null
+            ? card.Thumbnail
+            : MediaInfoService.LoadImage(_mediaInfo.GetCached(file)?.ThumbnailPath);
+
+    // ───────── Rename / Trash (Phase 1) ─────────
+
+    /// <summary>Sets the display name (null = back to the original name).</summary>
+    public async Task RenameAsync(FileCard card, string? displayName)
+    {
+        var updated = await _api.RenameAsync(card.File.Id, displayName);
+        card.UpdateFile(updated);
+        Changed?.Invoke();
+    }
+
+    /// <summary>Moves the cards to the Trash. Returns the ones the server actually trashed.</summary>
+    public async Task<List<FileCard>> TrashAsync(IReadOnlyCollection<FileCard> cards)
+    {
+        if (cards.Count == 0) return [];
+        List<int> ids;
+        if (cards.Count == 1)
+        {
+            await _api.DeleteFileAsync(cards.First().File.Id);
+            ids = [cards.First().File.Id];
+        }
+        else
+        {
+            ids = await _api.BulkAsync("trash", cards.Select(c => c.File.Id));
+        }
+        var removed = cards.Where(c => ids.Contains(c.File.Id)).ToList();
+        RemoveCards(removed);
+        return removed;
+    }
+
+    /// <summary>Deletes for good, skipping the Trash.</summary>
+    public async Task DeletePermanentlyAsync(IReadOnlyCollection<FileCard> cards)
+    {
+        if (cards.Count == 0) return;
+        if (cards.Count == 1) await _api.DeleteFileAsync(cards.First().File.Id, permanent: true);
+        else await _api.BulkAsync("delete", cards.Select(c => c.File.Id));
+        RemoveCards(cards);
+    }
+
+    /// <summary>Takes files out of the Trash and puts them back in the library.</summary>
+    public async Task RestoreAsync(IReadOnlyCollection<int> fileIds)
+    {
+        if (fileIds.Count == 0) return;
+        if (fileIds.Count == 1)
+        {
+            var file = await _api.RestoreAsync(fileIds.First());
+            Insert(file);
+        }
+        else
+        {
+            await _api.BulkAsync("restore", fileIds);
+            await RefreshAsync(); // simplest way to get the restored files' full rows
+            return;
+        }
+        Changed?.Invoke();
+    }
+
+    private void RemoveCards(IEnumerable<FileCard> cards)
+    {
+        foreach (var card in cards.ToList())
+        {
+            card.IsSelected = false;
+            Cards.Remove(card);
+            _byId.Remove(card.File.Id);
+        }
+        Changed?.Invoke();
+    }
+
+    /// <summary>Adds (or replaces) one file, keeping newest-first order.</summary>
+    private FileCard Insert(FileItem file)
+    {
+        if (_byId.TryGetValue(file.Id, out var existing))
+        {
+            existing.UpdateFile(file);
+            return existing;
+        }
+        var card = CreateCard(file);
+        var index = 0;
+        while (index < Cards.Count && Cards[index].File.CreatedAt >= file.CreatedAt) index++;
+        Cards.Insert(index, card);
+        _byId[file.Id] = card;
+        return card;
+    }
+
+    private FileCard CreateCard(FileItem file)
+    {
+        var card = new FileCard(file) { Progress = _progress.Get(file.Id) };
+        var info = _mediaInfo.GetCached(file);
+        if (info is not null) ApplyInfo(card, info);
+        if (card.IsPlayable && MediaInfoService.NeedsGeneration(info)) _mediaInfo.Enqueue(file);
+        return card;
     }
 
     private static void ApplyInfo(FileCard card, MediaInfo info)

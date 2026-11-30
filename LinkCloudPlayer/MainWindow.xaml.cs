@@ -19,6 +19,7 @@ public partial class MainWindow : Window
     private LibraryView? _library;
     private MediaInfoService? _mediaInfo;
     private LibraryStore? _store;
+    private DownloadManager? _downloads;
     private readonly WatchProgressStore _progress = new();
     private CancellationTokenSource? _openCts;
 
@@ -26,7 +27,11 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         SourceInitialized += (_, _) => UseDarkTitleBar();
-        Closed += (_, _) => _mediaInfo?.Dispose();
+        Closed += (_, _) =>
+        {
+            _downloads?.CancelAll();
+            _mediaInfo?.Dispose();
+        };
         ShowLogin();
     }
 
@@ -45,11 +50,16 @@ public partial class MainWindow : Window
         _store?.Dispose();
         _store = new LibraryStore(apiClient, _mediaInfo, _progress);
 
-        _library = new LibraryView(user, _store, Toasts, Dialogs);
+        _downloads?.CancelAll();
+        _downloads = new DownloadManager(apiClient, () => TryRenewSessionAsync(apiClient));
+
+        _library = new LibraryView(user, _store, Toasts, Dialogs, _downloads);
         _library.PlayRequested += OpenPlayer;
         _library.LoggedOut += () =>
         {
             CredentialStore.Clear();
+            _downloads?.CancelAll();
+            _downloads = null;
             _store?.Dispose();
             _store = null;
             _mediaInfo?.Dispose();
@@ -171,18 +181,29 @@ public partial class MainWindow : Window
     // in it expired. If the session really has expired, signs in again with
     // the saved login (only possible if "remember me" was used), which
     // refreshes the token cookie that BuildStreamUrl reads. Null = can't.
-    private static async Task<string?> RenewStreamUrlAsync(ApiClient apiClient, int fileId)
+    private static async Task<string?> RenewStreamUrlAsync(ApiClient apiClient, int fileId) =>
+        await TryRenewSessionAsync(apiClient) ? apiClient.BuildStreamUrl(fileId) : null;
+
+    // True if the session is valid, signing in again with the saved login
+    // (only there if "remember me" was used) when it has expired.
+    private static async Task<bool> TryRenewSessionAsync(ApiClient apiClient)
     {
-        if (await apiClient.MeAsync() is null)
+        try
         {
+            if (await apiClient.MeAsync() is not null) return true;
             var saved = CredentialStore.Load();
             if (saved is null
                 || !Uri.TryCreate(saved.ServerUrl, UriKind.Absolute, out var savedUri)
                 || Uri.Compare(savedUri, apiClient.BaseUri, UriComponents.SchemeAndServer, UriFormat.Unescaped, StringComparison.OrdinalIgnoreCase) != 0)
-                return null;
+                return false;
             await apiClient.LoginAsync(saved.Email, saved.Password);
+            return true;
         }
-        return apiClient.BuildStreamUrl(fileId);
+        catch (Exception ex)
+        {
+            AppLog.Write("stream.log", $"session renew failed: {ex.Message}");
+            return false;
+        }
     }
 
     private void ReturnToLibrary()

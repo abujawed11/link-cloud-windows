@@ -46,10 +46,47 @@ public sealed class MenuBuilder
         return this;
     }
 
-    /// <summary>A submenu; items added inside <paramref name="build"/> go into it.</summary>
-    public MenuBuilder Submenu(string glyph, string text, Action<MenuBuilder> build)
+    /// <summary>
+    /// A check item that flips without closing the menu (e.g. "Allow download").
+    /// </summary>
+    public MenuBuilder Toggle(string text, bool isChecked, Action<bool> onChanged)
     {
-        var sub = new MenuItem { Header = text, Icon = glyph };
+        var item = new MenuItem
+        {
+            Header = text,
+            IsCheckable = true,
+            IsChecked = isChecked,
+            StaysOpenOnClick = true,
+        };
+        item.Click += (_, e) =>
+        {
+            e.Handled = true;
+            onChanged(item.IsChecked);
+        };
+        _target.Items.Add(item);
+        return this;
+    }
+
+    /// <summary>
+    /// A submenu; items added inside <paramref name="build"/> go into it.
+    /// With <paramref name="onHeaderClick"/>, clicking the item itself (not
+    /// an entry of its submenu) runs that and closes the menu - e.g. "Copy
+    /// share link" copies a 7-day link, while the submenu offers other expiries.
+    /// </summary>
+    public MenuBuilder Submenu(string glyph, string text, Action<MenuBuilder> build, Action? onHeaderClick = null,
+        bool enabled = true)
+    {
+        var sub = new MenuItem { Header = text, Icon = glyph, IsEnabled = enabled };
+        if (onHeaderClick is not null)
+        {
+            sub.PreviewMouseLeftButtonUp += (_, e) =>
+            {
+                if (!ReferenceEquals(e.Source, sub)) return; // a click inside the submenu
+                e.Handled = true;
+                _menu.IsOpen = false;
+                onHeaderClick();
+            };
+        }
         var outer = _target;
         _target = sub;
         build(this);

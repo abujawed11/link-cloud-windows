@@ -216,8 +216,12 @@ more than **30 days** ago.
 | `POST /api/files/:id/share` | `{ expires_in: '24h'\|'7d'\|'30d'\|<custom seconds>, allow_download }`. Defaults: `7d`, `allow_download: true`. | `{ id, url, download_url, expires_at }`. The raw token is returned only here. |
 | `GET /api/shares` | `?file_id=` | Active links (no tokens). |
 | `DELETE /api/shares/:id` | — | Revoke. |
-| `GET /s/:token` | **public** | Streams inline with Range support (reuses `fileController.stream` logic). 404 if expired, revoked or trashed. |
-| `GET /s/:token/download` | **public** | Download with `Content-Disposition: attachment`, if `allow_download`. The file name is the display name, if set. |
+| `GET /api/s/:token` | **public** | Streams inline with Range support (reuses `fileController.stream` logic). 404 if expired, revoked or trashed. |
+| `GET /api/s/:token/download` | **public** | Download with `Content-Disposition: attachment`, if `allow_download`. The file name is the display name, if set. |
+
+Public routes live under `/api/s/` rather than `/s/`, because the production
+nginx config only forwards `/api/` to the backend. The base of the returned URL
+comes from the request, or from `PUBLIC_BASE_URL` if that is set.
 
 Tokens: 32 random bytes, base64url. They're looked up by `sha256(token)`, so a
 database leak doesn't leak working links. Public routes get their own rate
@@ -284,18 +288,24 @@ Known limit: while a video plays, its native video surface draws over the toast 
 ### Phase 1 — Video actions
 Backend: trash columns, trash/restore endpoints, share links, `display_name` + `PATCH`.
 
-- [ ] **Card menu**, in this order:
+- [x] **Card menu**, in this order:
   Play · Play from beginning · ─ · Add to playlist › · Add to collection › · Favourite · Mark as watched · ─ · Copy share link › · Download to PC · ─ · Details · Rename · ─ · Delete
   (the playlist, collection, favourite and watched items appear once their phases ship)
-- [ ] **Download to PC** — save dialog (remembers the last folder) → `DownloadManager`. A progress toast and Downloads page with cancel and retry. "Open folder" when done. Resumes after a network drop.
-- [ ] **Copy share link** — clicking it copies a **7-day** link straight away. The submenu offers *24 hours · 7 days · 30 days · Custom…* and an *Allow download* toggle (on by default). Copies the URL and shows a "Link copied" toast. The Details panel lists active links with **Revoke**.
-- [ ] **Copy download link** — same, but copies the `/s/:token/download` URL.
-- [ ] **Delete** — confirmation dialog with thumbnail, title and size ("Moves to Trash. Permanently deleted after 30 days."). Then a "Moved to Trash — Undo" toast. Shift+Delete or "Delete permanently" skips the trash, with a stronger warning.
-- [ ] **Trash page** — restore, delete permanently, empty Trash, days left until purge.
-- [ ] **Details panel** — name, original file name, size, date added, source URL, duration, resolution, video/audio codecs, audio and subtitle languages.
-- [ ] **Rename** — dialog that sets `display_name`; "Reset to original" option. Downloads then save under the new name (`<display name>.<original extension>`).
-- [ ] **Multi-select** — a checkbox on hover (or Ctrl+click / Shift+click). A bottom action bar shows *N selected · Download · Add to playlist · Delete · Clear*.
-- [ ] Keyboard: `Enter` play, `Delete` trash, `Ctrl+C` copy share link (7 days), `Ctrl+A` select all, `Esc` clear selection.
+  A right-click or "⋯" on a card that is part of a multi-selection opens a short menu for the selection instead.
+- [x] **Download to PC** — save dialog (remembers the last folder) → `DownloadManager`. A progress toast and Downloads panel with cancel and retry. "Show in folder" when done. Resumes after a network drop (data goes to `<name>.<file id>.lcpart` first).
+- [x] **Copy share link** — clicking it copies a **7-day** link straight away. The submenu offers *24 hours · 7 days · 30 days · Custom…* and an *Allow download* toggle (on by default, remembered in `settings.json`). Copies the URL and shows a "Link copied" toast. The Details panel lists active links with **Revoke**.
+- [x] **Copy download link** — in the same submenu; copies the `/api/s/:token/download` URL (always allows downloading).
+- [x] **Delete** — confirmation dialog with thumbnail, title and size ("Moves to Trash. Permanently deleted after 30 days."). Then a "Moved to Trash — Undo" toast. Shift+Delete, or "Delete permanently" (shown when Shift is held while opening the menu), skips the trash, with a stronger warning.
+- [x] **Trash** — restore, delete permanently, empty Trash, days left until purge. A side panel for now (header button); it becomes a sidebar page in Phase 3.
+- [x] **Details panel** — name, original file name, size, date added, source URL, duration, resolution, video/audio codecs, audio and subtitle languages. Codecs and subtitles are read for newly probed files only; files probed before this version show what was read then.
+- [x] **Rename** — dialog that sets `display_name`; "Reset to original" option. Downloads then save under the new name (`<display name>.<original extension>`).
+- [x] **Multi-select** — a tick on hover (or Ctrl+click / Shift+click). A bottom action bar shows *N selected · Download · Delete · Select all · Clear* ("Add to playlist" comes with Phase 4). While anything is selected, a plain click toggles too.
+- [x] Keyboard: `Enter` play, `Delete` trash, `Ctrl+C` copy share link (7 days), `Ctrl+A` select all, `Esc` clear selection. They act on the selection, or else on the card under the mouse.
+
+Backend (link-cloud): migration `004_library_features.sql` (all tables from 3.1), `PATCH /api/files/:id`,
+Trash endpoints + hourly sweep (`TRASH_RETENTION_DAYS`), `POST /api/files/bulk`, share links
+(`controllers/shareController.js`, public `/api/s/:token`), downloads named after the display name.
+The web app's Delete now moves files to the Trash too (its confirm text says so).
 
 **Done when:** a video can be downloaded, shared with an expiring link that opens in a browser while logged out, trashed, restored and permanently deleted. Everything shows up the same way after restarting the app.
 

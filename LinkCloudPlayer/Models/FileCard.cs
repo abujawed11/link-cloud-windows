@@ -11,24 +11,49 @@ public class FileCard : INotifyPropertyChanged
     private MediaInfo? _info;
     private ImageSource? _thumbnail;
     private WatchProgress? _progress;
+    private bool _isSelected;
 
     public FileCard(FileItem file)
     {
         File = file;
         var parsed = TitleParser.Parse(file.OriginalName);
-        Title = parsed.Title;
-        Year = parsed.Year;
         Quality = parsed.Quality;
         FilenameLanguages = parsed.Languages;
+        _parsedTitle = parsed.Title;
+        _parsedYear = parsed.Year;
     }
 
-    public FileItem File { get; }
-    public string Title { get; }
-    public int? Year { get; }
+    private readonly string _parsedTitle;
+    private readonly int? _parsedYear;
+
+    public FileItem File { get; private set; }
+
+    /// <summary>A name the user chose (rename) is shown as typed; otherwise the title parsed from the file name.</summary>
+    public string Title => File.HasDisplayName ? File.DisplayName!.Trim() : _parsedTitle;
+    public int? Year => File.HasDisplayName ? null : _parsedYear;
     public string? Quality { get; }
     public IReadOnlyList<string> FilenameLanguages { get; }
 
     public string DisplayTitle => Year is int y ? $"{Title} ({y})" : Title;
+
+    /// <summary>Takes the server's updated copy of the file (e.g. after a rename).</summary>
+    public void UpdateFile(FileItem file)
+    {
+        File = file;
+        RaiseAll();
+    }
+
+    /// <summary>Ticked in multi-select.</summary>
+    public bool IsSelected
+    {
+        get => _isSelected;
+        set
+        {
+            if (_isSelected == value) return;
+            _isSelected = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsSelected)));
+        }
+    }
     public bool IsPlayable => File.IsVideo || File.IsAudio;
 
     public MediaInfo? Info

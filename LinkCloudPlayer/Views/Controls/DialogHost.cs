@@ -15,6 +15,8 @@ public enum DialogButtonKind { Secondary, Primary, Danger }
 public record DialogButton(string Text, string Result, DialogButtonKind Kind = DialogButtonKind.Secondary,
     bool IsDefault = false);
 
+public sealed record PromptResult(string Button, string Text);
+
 public sealed class DialogOptions
 {
     public string Title { get; init; } = "";
@@ -107,6 +109,18 @@ public sealed class DialogHost : Grid
     public async Task<string?> PromptAsync(string title, string? message = null, string initialText = "",
         string confirmText = "Save", Func<string, string?>? validate = null)
     {
+        var result = await PromptAsync(title, message, initialText, confirmText, [], validate);
+        return result?.Button == "ok" ? result.Text : null;
+    }
+
+    /// <summary>
+    /// Like <see cref="PromptAsync(string, string?, string, string, Func{string, string?}?)"/>, with extra
+    /// buttons (e.g. "Reset to original"). Returns the button clicked ("ok" for the confirm button) and
+    /// the text; extra buttons skip validation. Null = cancelled.
+    /// </summary>
+    public async Task<PromptResult?> PromptAsync(string title, string? message, string initialText,
+        string confirmText, IReadOnlyList<DialogButton> extraButtons, Func<string, string?>? validate = null)
+    {
         var box = new TextBox
         {
             Text = initialText,
@@ -143,13 +157,15 @@ public sealed class DialogHost : Grid
                 [
                     new(confirmText, "ok", DialogButtonKind.Primary, IsDefault: true),
                     new("Cancel", "cancel"),
+                    .. extraButtons,
                 ],
             });
-            if (result != "ok") return null;
+            if (result is null or "cancel") return null;
 
             var text = box.Text.Trim();
+            if (result != "ok") return new PromptResult(result, text);
             var problem = validate?.Invoke(text) ?? (text.Length == 0 ? "Please enter a name." : null);
-            if (problem is null) return text;
+            if (problem is null) return new PromptResult("ok", text);
             error.Text = problem;
             error.Visibility = Visibility.Visible;
             panel.Children.Clear(); // detach so the next ShowAsync can re-parent them

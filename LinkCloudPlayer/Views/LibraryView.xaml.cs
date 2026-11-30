@@ -9,11 +9,17 @@ using LinkCloudPlayer.Views.Controls;
 
 namespace LinkCloudPlayer.Views;
 
+/// <summary>
+/// Home screen: hero, Continue Watching, the library grid. Video actions
+/// (menu, share, download, delete, rename, multi-select, panels) are in
+/// LibraryView.Actions.cs.
+/// </summary>
 public partial class LibraryView : UserControl
 {
     private readonly LibraryStore _store;
     private readonly ToastHost _toasts;
     private readonly DialogHost _dialogs;
+    private readonly DownloadManager _downloads;
     private readonly ICollectionView _libraryView;
     private FileCard? _heroCard;
     private FileCard? _resumeCard;
@@ -24,12 +30,13 @@ public partial class LibraryView : UserControl
     public event Action<FileItem, string, long>? PlayRequested;
     public event Action? LoggedOut;
 
-    public LibraryView(User user, LibraryStore store, ToastHost toasts, DialogHost dialogs)
+    public LibraryView(User user, LibraryStore store, ToastHost toasts, DialogHost dialogs, DownloadManager downloads)
     {
         InitializeComponent();
         _store = store;
         _toasts = toasts;
         _dialogs = dialogs;
+        _downloads = downloads;
         UserEmailText.Text = user.Email;
         AvatarText.Text = user.Email.Length > 0 ? user.Email[..1].ToUpperInvariant() : "?";
 
@@ -39,9 +46,12 @@ public partial class LibraryView : UserControl
 
         _store.Changed += RebuildSections;
         _store.CardUpdated += OnCardUpdated;
+        _downloads.ItemChanged += OnDownloadChanged;
+        UpdateDownloadsBadge();
 
         Loaded += async (_, _) =>
         {
+            Focus();
             if (!_loadedOnce)
             {
                 _loadedOnce = true;
@@ -55,6 +65,7 @@ public partial class LibraryView : UserControl
     private async Task RefreshAsync()
     {
         HideError();
+        ClearSelection();
         try
         {
             await _store.RefreshAsync(); // raises Changed -> RebuildSections
@@ -68,6 +79,7 @@ public partial class LibraryView : UserControl
     private void OnCardUpdated(FileCard card)
     {
         if (ReferenceEquals(card, _heroCard)) ShowHero(card);
+        RefreshDetailsIfShowing(card);
     }
 
     /// <summary>Called by MainWindow when the user comes back from the player.</summary>
@@ -75,8 +87,11 @@ public partial class LibraryView : UserControl
     {
         _store.ReloadProgress(); // raises Changed -> RebuildSections
         // Restore the scroll position once layout has run again.
-        Dispatcher.BeginInvoke(() => MainScroll.ScrollToVerticalOffset(_savedScrollOffset),
-            System.Windows.Threading.DispatcherPriority.Loaded);
+        Dispatcher.BeginInvoke(() =>
+        {
+            MainScroll.ScrollToVerticalOffset(_savedScrollOffset);
+            Focus();
+        }, System.Windows.Threading.DispatcherPriority.Loaded);
     }
 
     private void RebuildSections()
@@ -99,6 +114,7 @@ public partial class LibraryView : UserControl
         LibraryHeader.Text = searching ? $"Results for \"{SearchBox.Text.Trim()}\"" : "My Library";
         EmptyText.Text = searching ? "No titles match your search." : "Your library is empty. Files you download on the server will show up here.";
         EmptyText.Visibility = visibleCount == 0 ? Visibility.Visible : Visibility.Collapsed;
+        UpdateSelectionBar();
     }
 
     private void ShowHero(FileCard card)
@@ -143,7 +159,12 @@ public partial class LibraryView : UserControl
 
     private void OnSearchKeyDown(object sender, KeyEventArgs e)
     {
-        if (e.Key == Key.Escape) SearchBox.Clear();
+        if (e.Key == Key.Escape)
+        {
+            if (SearchBox.Text.Length > 0) SearchBox.Clear();
+            else Focus();
+            e.Handled = true;
+        }
     }
 
     // ───────────────────────── Playing ─────────────────────────
@@ -151,6 +172,27 @@ public partial class LibraryView : UserControl
     private void OnCardClick(object sender, MouseButtonEventArgs e)
     {
         if ((sender as FrameworkElement)?.DataContext is not FileCard card) return;
+        Focus();
+
+        // Multi-select: Ctrl+click toggles, Shift+click selects a range, and
+        // while anything is selected a plain click toggles too.
+        if ((Keyboard.Modifiers & ModifierKeys.Control) != 0 || (IsSelecting && Keyboard.Modifiers == ModifierKeys.None))
+        {
+            ToggleSelected(card);
+            return;
+        }
+        if ((Keyboard.Modifiers & ModifierKeys.Shift) != 0)
+        {
+            SelectRange(card);
+            return;
+        }
+
+        Open(card);
+    }
+
+    /// <summary>Plays the card, offering to resume if it was watched part-way.</summary>
+    private void Open(FileCard card)
+    {
         if (!card.IsPlayable)
         {
             ShowError($"\"{card.File.OriginalName}\" doesn't look like a playable video/audio file.");
@@ -163,6 +205,7 @@ public partial class LibraryView : UserControl
     private void Play(FileCard card, long startMs)
     {
         HideError();
+        SidePanelHost.Close();
         _savedScrollOffset = MainScroll.VerticalOffset;
         PlayRequested?.Invoke(card.File, card.DisplayTitle, startMs);
     }
@@ -176,107 +219,6 @@ public partial class LibraryView : UserControl
     {
         if (_heroCard is not null) Play(_heroCard, 0);
     }
-
-    // ───────────────────────── Card menu ─────────────────────────
-    // Right-click and the hover "⋯" button open the same menu.
-
-    private void OnCardRightClick(object sender, MouseButtonEventArgs e)
-    {
-        if (sender is not FrameworkElement fe || fe.DataContext is not FileCard card) return;
-        e.Handled = true;
-        MenuBuilder.OpenAtPointer(BuildCardMenu(card), fe);
-    }
-
-    private void OnCardMoreClick(object sender, RoutedEventArgs e)
-    {
-        if (sender is not FrameworkElement fe || fe.DataContext is not FileCard card) return;
-        e.Handled = true; // don't also count as a click on the card
-        MenuBuilder.OpenBelow(BuildCardMenu(card), fe);
-    }
-
-    // Order follows feature-roadmap.md (Phase 1); items appear as their phases ship.
-    private ContextMenu BuildCardMenu(FileCard card)
-    {
-        var menu = new MenuBuilder();
-        if (card.IsPlayable)
-        {
-            if (card.HasProgress)
-            {
-                menu.Item(Glyphs.Play, card.ResumeLabel, () => Play(card, card.ResumePositionMs));
-                menu.Item(Glyphs.PlayFromStart, "Play from beginning", () => Play(card, 0));
-            }
-            else
-            {
-                menu.Item(Glyphs.Play, "Play", () => Play(card, 0));
-            }
-        }
-        menu.Separator();
-        if (card.HasProgress)
-            menu.Item(Glyphs.Close, "Remove from Continue Watching", () => RemoveFromContinueWatching(card));
-#if DEBUG
-        menu.Separator();
-        menu.Submenu(Glyphs.Settings, "Developer", sub => sub
-            .Item(Glyphs.Info, "Test toast", ShowTestToast)
-            .Item(Glyphs.Download, "Test progress toast", ShowTestProgressToast)
-            .Item(Glyphs.Info, "Test dialog", () => _ = ShowTestDialogAsync(card))
-            .Item(Glyphs.Rename, "Test prompt", () => _ = ShowTestPromptAsync(card))
-            .Item(Glyphs.Delete, "Test danger item", ShowTestToast, "Del", danger: true));
-#endif
-        return menu.Build();
-    }
-
-    private void RemoveFromContinueWatching(FileCard card)
-    {
-        var removed = _store.RemoveProgress(card);
-        if (removed is null) return;
-        _toasts.Show($"Removed \"{card.DisplayTitle}\" from Continue Watching", Glyphs.Check, "Undo",
-            () => _store.RestoreProgress(card, removed));
-    }
-
-#if DEBUG
-    // Phase 0 check: "a test toast and dialog render correctly". Debug builds only.
-
-    private void ShowTestToast() =>
-        _toasts.Show("Link copied to clipboard", Glyphs.Link);
-
-    private void ShowTestProgressToast()
-    {
-        var toast = _toasts.Show("Downloading… 0%", Glyphs.Download, duration: Timeout.InfiniteTimeSpan);
-        toast.Progress = 0;
-        var timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(80) };
-        timer.Tick += (_, _) =>
-        {
-            if (toast.IsClosed) { timer.Stop(); return; }
-            var p = Math.Min(1, (toast.Progress ?? 0) + 0.02);
-            toast.Progress = p;
-            toast.Message = $"Downloading… {p:P0}";
-            if (p >= 1)
-            {
-                timer.Stop();
-                toast.Message = "Download complete";
-                toast.Progress = null;
-                toast.CloseAfter(ToastHost.DefaultDuration);
-            }
-        };
-        timer.Start();
-    }
-
-    private async Task ShowTestDialogAsync(FileCard card)
-    {
-        var ok = await _dialogs.ConfirmAsync(
-            $"Delete \"{card.DisplayTitle}\"?",
-            $"{card.File.SizeLabel}. Moves to Trash. Permanently deleted after 30 days. (Test only — nothing is deleted.)",
-            "Move to Trash", danger: true, image: card.Thumbnail);
-        _toasts.Show(ok ? "Confirmed (test)" : "Cancelled (test)", Glyphs.Info);
-    }
-
-    private async Task ShowTestPromptAsync(FileCard card)
-    {
-        var name = await _dialogs.PromptAsync("Rename", "Shown in the library and used for downloads. (Test only.)",
-            card.DisplayTitle, validate: t => t.Length > 200 ? "That name is too long." : null);
-        if (name is not null) _toasts.Show($"New name would be \"{name}\" (test)", Glyphs.Rename);
-    }
-#endif
 
     // ───────────────────────── Resume prompt ─────────────────────────
 
@@ -320,6 +262,10 @@ public partial class LibraryView : UserControl
             HideResumePrompt();
             e.Handled = true;
         }
+        else if (HandleShortcut(e))
+        {
+            e.Handled = true;
+        }
         base.OnPreviewKeyDown(e);
     }
 
@@ -336,6 +282,7 @@ public partial class LibraryView : UserControl
     {
         _store.Changed -= RebuildSections;
         _store.CardUpdated -= OnCardUpdated;
+        _downloads.ItemChanged -= OnDownloadChanged;
         LoggedOut?.Invoke();
     }
 
