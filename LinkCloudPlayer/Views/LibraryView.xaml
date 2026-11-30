@@ -194,6 +194,75 @@
             </DataTemplate.Triggers>
         </DataTemplate>
 
+        <!-- Compact horizontal tile for Continue Watching: thumbnail left, details right -->
+        <DataTemplate x:Key="ContinueCardTemplate">
+            <Border x:Name="Tile" Width="340" Height="84" Margin="0,0,14,14" CornerRadius="6"
+                    Background="#1C1C1C" BorderBrush="#26FFFFFF" BorderThickness="1" Cursor="Hand"
+                    MouseLeftButtonUp="OnCardClick" ContextMenu="{StaticResource CardMenu}"
+                    ToolTip="{Binding File.OriginalName}">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="148" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+
+                    <!-- Thumbnail -->
+                    <Grid ClipToBounds="True">
+                        <Border CornerRadius="5,0,0,5">
+                            <Border.Background>
+                                <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                                    <GradientStop Color="#2B2B2B" Offset="0" />
+                                    <GradientStop Color="#1A1A1A" Offset="1" />
+                                </LinearGradientBrush>
+                            </Border.Background>
+                            <Path Data="{StaticResource IconFilm}" Fill="#22FFFFFF" Stretch="Uniform"
+                                  Width="32" Height="32" />
+                        </Border>
+                        <Border CornerRadius="5,0,0,5">
+                            <Border.Background>
+                                <ImageBrush ImageSource="{Binding Thumbnail}" Stretch="UniformToFill" />
+                            </Border.Background>
+                        </Border>
+                        <!-- Play badge, brighter on hover -->
+                        <Border x:Name="TileShade" CornerRadius="5,0,0,5" Background="#33000000">
+                            <Border x:Name="TilePlay" Width="34" Height="34" CornerRadius="17"
+                                    Background="#99000000" BorderBrush="#E6FFFFFF" BorderThickness="1.5">
+                                <Path x:Name="TilePlayIcon" Data="{StaticResource IconPlay}" Fill="White"
+                                      Stretch="Uniform" Width="13" Height="13" Margin="2,0,0,0" />
+                            </Border>
+                        </Border>
+                        <!-- Progress along the bottom edge -->
+                        <Grid VerticalAlignment="Bottom" Height="3">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="{Binding ProgressDone}" />
+                                <ColumnDefinition Width="{Binding ProgressLeft}" />
+                            </Grid.ColumnDefinitions>
+                            <Border Grid.ColumnSpan="2" Background="#80505050" />
+                            <Border Grid.Column="0" Background="{StaticResource AccentBrush}" />
+                        </Grid>
+                    </Grid>
+
+                    <!-- Details -->
+                    <StackPanel Grid.Column="1" Margin="12,0,10,0" VerticalAlignment="Center">
+                        <TextBlock Text="{Binding DisplayTitle}" FontSize="13.5" FontWeight="SemiBold"
+                                   TextWrapping="Wrap" TextTrimming="CharacterEllipsis" MaxHeight="38"
+                                   LineHeight="18" />
+                        <TextBlock Text="{Binding RemainingLabel}" FontSize="12" FontWeight="SemiBold"
+                                   Foreground="#E87C82" Margin="0,4,0,0" />
+                    </StackPanel>
+                </Grid>
+            </Border>
+            <DataTemplate.Triggers>
+                <Trigger SourceName="Tile" Property="IsMouseOver" Value="True">
+                    <Setter TargetName="Tile" Property="Background" Value="#2A2A2A" />
+                    <Setter TargetName="Tile" Property="BorderBrush" Value="#59FFFFFF" />
+                    <Setter TargetName="TileShade" Property="Background" Value="#00000000" />
+                    <Setter TargetName="TilePlay" Property="Background" Value="#F2FFFFFF" />
+                    <Setter TargetName="TilePlayIcon" Property="Fill" Value="Black" />
+                </Trigger>
+            </DataTemplate.Triggers>
+        </DataTemplate>
+
         <!-- Hovered tile draws above its neighbours -->
         <Style x:Key="CardContainer" TargetType="ContentPresenter">
             <Style.Triggers>
@@ -289,9 +358,8 @@
 
                     <StackPanel x:Name="ContinueSection" Visibility="Collapsed">
                         <TextBlock Text="Continue Watching" Style="{StaticResource SectionHeader}" />
-                        <ItemsControl x:Name="ContinueList" ItemTemplate="{StaticResource CardTemplate}"
-                                      ItemsPanel="{StaticResource WrapPanelTemplate}"
-                                      ItemContainerStyle="{StaticResource CardContainer}" />
+                        <ItemsControl x:Name="ContinueList" ItemTemplate="{StaticResource ContinueCardTemplate}"
+                                      ItemsPanel="{StaticResource WrapPanelTemplate}" Margin="0,0,0,24" />
                     </StackPanel>
 
                     <TextBlock x:Name="LibraryHeader" Text="My Library" Style="{StaticResource SectionHeader}" />
