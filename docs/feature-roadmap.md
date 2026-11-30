@@ -1,0 +1,366 @@
+# Link Cloud Player — Feature Roadmap
+
+Status: **planning** · Created 2026-11-30
+
+This document is the plan for the next round of features in the Windows player
+(`LinkCloudPlayer`) and the backend changes in `link-cloud` that they need.
+
+**Guiding decision:** all user data — watch progress, playlists, collections,
+favourites, share links, trash — lives **on the server**, not on the PC. The app
+keeps only a small offline cache so it still works when the server is briefly
+unreachable. That way the same library state shows up on every PC and,
+later, in the web app.
+
+---
+
+## 1. Where we are today
+
+### Windows app
+| Area | Current state |
+|---|---|
+| Library | `GET /api/files`, poster grid ("My Library") + compact "Continue Watching" tiles + hero banner. Search box. |
+| Player | LibVLC, audio/subtitle tracks, seek previews, stream cache proxy (`StreamCacheProxy.cs`). |
+| Resume points | **Local only** — `%LocalAppData%\LinkCloudPlayer\progress.json` via `WatchProgressStore.cs`, keyed by file id only (not by user or server). |
+| Card actions | Right-click: "Play from beginning", "Remove from Continue Watching". |
+| Icons | Hand-written `Path` geometries in `LibraryView.xaml`. |
+
+### Backend (`link-cloud/backend`, Express + MySQL)
+| Endpoint | Used by app? | Notes |
+|---|---|---|
+| `POST /api/auth/login`, `GET /api/auth/me` | yes | Cookie JWT, 7-day expiry. |
+| `GET /api/files` | yes | Per-user list. |
+| `GET /api/files/:id/stream` | yes | Accepts cookie **or** `?token=`. |
+| `GET /api/files/:id/download` | no | Cookie only — the app's `HttpClient` has the cookie, so this works as-is. |
+| `DELETE /api/files/:id` | no | **Hard delete** — removes the file from disk and the DB row immediately. |
+| `/api/jobs/*` | no | Download-from-URL jobs, SSE progress events, `GET /api/jobs/usage`. |
+| `/api/uploads/*` | no | Resumable chunked uploads. |
+
+Schema changes go in `backend/src/db/migrations/NNN_name.sql` (applied by
+`npm run db:migrate`) **and** are mirrored into `backend/src/db/schema.sql`
+for fresh installs. The latest migration is `003_uploads.sql`.
+
+### Known gaps / problems
+1. Resume points don't sync, and can mix between accounts/servers on one PC.
+2. The only "link" the app can build today embeds the user's **full 7-day JWT**
+   (`BuildStreamUrl`) — sharing it would hand out full account access. It must
+   never be used for "Copy link".
+3. Delete is permanent and instant — no undo.
+4. No way to organise videos beyond search.
+
+---
+
+## 2. Design language
+
+### Icons — Segoe Fluent Icons
+Use the icon font built into Windows 11 (`Segoe Fluent Icons`, falling back to
+`Segoe MDL2 Assets` on Windows 10). Native look, no package, crisp at any DPI,
+colour follows `Foreground`.
+
+```xml
+<FontFamily x:Key="IconFont">Segoe Fluent Icons, Segoe MDL2 Assets</FontFamily>
+<TextBlock FontFamily="{StaticResource IconFont}" Text="&#xE74D;" FontSize="16" />
+```
+
+Proposed glyphs (verify each in Character Map before use):
+
+| Action | Glyph | Action | Glyph |
+|---|---|---|---|
+| Play | `E768` | More (⋯) | `E712` |
+| Play from beginning | `E72C` | Info / Details | `E946` |
+| Delete | `E74D` | Download | `E896` |
+| Copy link | `E71B` | Share | `E72D` |
+| Add / Add to list | `E710` | Collection (folder) | `E8B7` |
+| Playlist | `E90B` | Favourite (outline / filled) | `E734` / `E735` |
+| Watched (eye) | `E890` | Rename | `E8AC` |
+| Home | `E80F` | Movies (video) | `E714` |
+| TV shows | `E7F4` | Audio | `E8D6` |
+| Search | `E721` | Filter | `E71C` |
+| Sort | `E8CB` | Grid view / List view | `F0E2` / `E8FD` |
+| Shuffle | `E8B1` | Repeat | `E8EE` |
+| Next / Previous | `E893` / `E892` | Upload | `E898` |
+| Open folder | `E838` | Restore (undo) | `E7A7` |
+| Storage | `EDA2` | Settings | `E713` |
+| Check / select | `E73E` | Close / cancel | `E711` |
+
+The existing `Path` geometries can stay where they are already used; new UI
+uses the icon font, and old ones are migrated opportunistically.
+
+### Shared UI building blocks (built once in Phase 0, used everywhere)
+- **Dark context menu style** — rounded, `#1F1F1F`, icon column + label + optional shortcut text, submenus, separators, red "danger" item style for Delete.
+- **Toast host** — bottom-right stacked notifications ("Link copied", "Download complete — Open folder", "Moved to Trash — Undo").
+- **Dialog host** — in-window modal (like the existing resume prompt) for confirmations and small forms (new playlist name, share-link expiry).
+- **Card "⋯" button** — appears on hover in the top-right of both poster cards and Continue Watching tiles; opens the same menu as right-click.
+- **Side panel** — slides in from the right for Details, and for the download queue.
+
+---
+
+## 3. Server-side design
+
+One migration, `004_library_features.sql`, adds everything the phases below need.
+It can also be split up and shipped phase by phase.
+
+### 3.1 Schema
+
+```sql
+-- Per-file user state: resume point, watched, favourite.
+-- Files already belong to exactly one user (files.user_id), so file_id is the key.
+CREATE TABLE IF NOT EXISTS file_state (
+  file_id         INT UNSIGNED NOT NULL PRIMARY KEY,
+  position_ms     BIGINT UNSIGNED NOT NULL DEFAULT 0,
+  duration_ms     BIGINT UNSIGNED NOT NULL DEFAULT 0,
+  watched         TINYINT(1) NOT NULL DEFAULT 0,
+  favorite        TINYINT(1) NOT NULL DEFAULT 0,
+  last_watched_at TIMESTAMP NULL,
+  updated_at      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  FOREIGN KEY (file_id) REFERENCES files(id) ON DELETE CASCADE
+);
+
+-- Collections (unordered folders) and playlists (ordered) share one table.
+CREATE TABLE IF NOT EXISTS lists (
+  id          INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  user_id     INT UNSIGNED NOT NULL,
+  kind        ENUM('collection','playlist') NOT NULL,
+  name        VARCHAR(200) NOT NULL,
+  description VARCHAR(1000) NULL,
+  cover_file_id INT UNSIGNED NULL,           -- thumbnail to show; NULL = first item
+  created_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+  FOREIGN KEY (cover_file_id) REFERENCES files(id) ON DELETE SET NULL,
+  UNIQUE KEY uq_lists_user_kind_name (user_id, kind, name)
+);
+
+CREATE TABLE IF NOT EXISTS list_items (
+  list_id   INT UNSIGNED NOT NULL,
+  file_id   INT UNSIGNED NOT NULL,
+  position  INT UNSIGNED NOT NULL DEFAULT 0, -- order within a playlist; ignored for collections
+  added_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (list_id, file_id),
+  FOREIGN KEY (list_id) REFERENCES lists(id) ON DELETE CASCADE,
+  FOREIGN KEY (file_id) REFERENCES files(id) ON DELETE CASCADE,
+  INDEX idx_list_items_order (list_id, position)
+);
+
+-- Share links: scoped to one file, expiring, revocable.
+-- Only a hash of the token is stored; the raw token exists only in the URL.
+CREATE TABLE IF NOT EXISTS share_links (
+  id          INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  user_id     INT UNSIGNED NOT NULL,
+  file_id     INT UNSIGNED NOT NULL,
+  token_hash  CHAR(64) NOT NULL UNIQUE,      -- sha256(token) hex
+  allow_download TINYINT(1) NOT NULL DEFAULT 1,
+  expires_at  TIMESTAMP NULL,                -- NULL = never (discouraged)
+  revoked_at  TIMESTAMP NULL,
+  hits        INT UNSIGNED NOT NULL DEFAULT 0,
+  created_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+  FOREIGN KEY (file_id) REFERENCES files(id) ON DELETE CASCADE
+);
+
+-- Trash + rename.
+ALTER TABLE files
+  ADD COLUMN display_name VARCHAR(512) NULL AFTER original_name,
+  ADD COLUMN deleted_at   TIMESTAMP NULL,
+  ADD INDEX idx_files_user_deleted (user_id, deleted_at);
+```
+
+Notes:
+- If a file is ever shared between users later, `file_state` becomes `(user_id, file_id)` — not needed now.
+- Trashed files still count against the storage quota until purged. That is the honest behaviour, and the usage bar should say so.
+- A file that is in the trash disappears from lists and share links stop working, but the rows are kept so a restore brings everything back.
+
+### 3.2 Endpoints
+
+All need `requireAuth` unless marked **public**. Every handler checks ownership
+through the existing `findOwned` pattern.
+
+**Files**
+| Method & path | Body / query | Result |
+|---|---|---|
+| `GET /api/files` | `?include=state` | Adds `display_name`, and with `include=state`, each file's `state` (`position_ms`, `duration_ms`, `watched`, `favorite`, `last_watched_at`). Excludes trashed files. |
+| `PATCH /api/files/:id` | `{ display_name }` | Rename (display only; the file on disk keeps its name). `null` resets it. |
+| `DELETE /api/files/:id` | — | **Changes meaning:** moves the file to Trash (`deleted_at = NOW()`). |
+| `DELETE /api/files/:id?permanent=1` | — | Real delete (old behaviour). |
+| `GET /api/files/trash` | — | Trashed files, newest first, with `purge_at`. |
+| `POST /api/files/:id/restore` | — | Clears `deleted_at`. |
+| `DELETE /api/files/trash` | — | Empty Trash. |
+| `POST /api/files/bulk` | `{ action: 'trash'\|'restore'\|'delete', ids: [] }` | Bulk version, for multi-select. |
+
+A sweep, like the existing stale-upload sweep, permanently deletes files trashed
+more than **30 days** ago.
+
+**Watch state**
+| Method & path | Body | Result |
+|---|---|---|
+| `PUT /api/files/:id/state` | `{ position_ms, duration_ms, client_updated_at }` | Upsert resume point. **Last-write-wins** on `client_updated_at`, so an older offline write can't overwrite a newer one. Past 95% the file is marked `watched=1` and its position is reset to 0. |
+| `PATCH /api/files/:id/state` | `{ watched?, favorite? }` | Toggle flags. |
+| `DELETE /api/files/:id/state/progress` | — | "Remove from Continue Watching". |
+| `POST /api/state/import` | `{ items: [{ file_id, position_ms, duration_ms, updated_at }] }` | One-time upload of the old local `progress.json`; never overwrites newer server data. |
+
+**Collections & playlists**
+| Method & path | Body | Result |
+|---|---|---|
+| `GET /api/lists` | `?kind=playlist\|collection` | Lists with `item_count` and cover file id. |
+| `POST /api/lists` | `{ kind, name, description? }` | Create. |
+| `GET /api/lists/:id` | — | List with ordered items, each with its file and state. |
+| `PATCH /api/lists/:id` | `{ name?, description?, cover_file_id? }` | Edit. |
+| `DELETE /api/lists/:id` | — | Delete the list (the videos are kept). |
+| `POST /api/lists/:id/items` | `{ file_ids: [], position? }` | Add. Already-present items are ignored. |
+| `DELETE /api/lists/:id/items/:fileId` | — | Remove one item. |
+| `PUT /api/lists/:id/order` | `{ file_ids: [] }` | Full reorder after drag-and-drop. |
+| `GET /api/files/:id/lists` | — | Which lists contain this file, so menus can show ticks. |
+
+**Share links**
+| Method & path | Body | Result |
+|---|---|---|
+| `POST /api/files/:id/share` | `{ expires_in: '1h'\|'24h'\|'7d'\|'30d', allow_download }` | `{ id, url, download_url, expires_at }`. The raw token is returned only here. |
+| `GET /api/shares` | `?file_id=` | Active links (no tokens). |
+| `DELETE /api/shares/:id` | — | Revoke. |
+| `GET /s/:token` | **public** | Streams inline with Range support (reuses `fileController.stream` logic). 404 if expired, revoked or trashed. |
+| `GET /s/:token/download` | **public** | Download with `Content-Disposition: attachment`, if `allow_download`. |
+
+Tokens: 32 random bytes, base64url. They're looked up by `sha256(token)`, so a
+database leak doesn't leak working links. Public routes get their own rate
+limiter (`middleware/rateLimit.js`), and every hit increments `hits`.
+
+**Already existing, to wire into the app later**
+- `POST /api/jobs` + `GET /api/jobs/events` (SSE) — "Add from URL".
+- `/api/uploads` — "Upload from PC".
+- `GET /api/jobs/usage` — storage bar.
+
+### 3.3 Web app follow-ups (optional, after the Windows app)
+`frontend/src/components/FileList.jsx`, `VideoPlayer.jsx` and `MediaPlayer.jsx`
+can adopt the same endpoints, so resume points, playlists and the trash behave
+the same in the browser.
+
+---
+
+## 4. App-side architecture
+
+New pieces in `LinkCloudPlayer`:
+
+| Piece | Responsibility |
+|---|---|
+| `Services/ApiClient.cs` (extended) | Typed methods for every endpoint above. |
+| `Services/LibraryStore.cs` | Single in-memory source of truth: files + state + lists. Raises change events so the hero, Continue Watching, grid, sidebar counts and open panels all refresh together. Replaces the ad-hoc rebuilding in `LibraryView.xaml.cs`. |
+| `Services/ProgressSync.cs` | Replaces `WatchProgressStore`. While playing it sends `PUT …/state` every ~15s and on pause/seek/stop/close. Writes that fail go into an **offline queue** (`%LocalAppData%\LinkCloudPlayer\<server-host>\<user-id>\pending-state.json`) that is flushed on reconnect. |
+| `Services/DownloadManager.cs` | Queue of downloads to disk: progress, speed, ETA, cancel, resume after interruption (HTTP Range), "Open folder". Remembers the last folder used. |
+| `Services/LocalCache.cs` | Per-server, per-user cache folder for the last library snapshot (fast start, offline view) and the migration marker. |
+| `Views/Controls/` | `IconButton`, `CardMenu`, `ToastHost`, `DialogHost`, `SidePanel`, `Sidebar`. |
+| `Views/DetailsPanel.xaml` | File details + technical info (via `MediaInfoService`) + lists it belongs to + share links. |
+| `Views/ListView.xaml` | One playlist or collection. |
+| `Views/TrashView.xaml`, `Views/DownloadsView.xaml` | Their sidebar pages. |
+
+### Migrating the local resume points
+On the first login after the update:
+1. Read `progress.json`.
+2. `POST /api/state/import` with every entry whose `file_id` exists in this user's `GET /api/files`.
+3. On success, rename it to `progress.imported.json`. It stays as a backup and is never read again.
+
+This runs per server and user, so a second account on the same PC doesn't import
+the first account's history.
+
+---
+
+## 5. Phases
+
+Each phase ships on its own and leaves the app fully working.
+
+### Phase 0 — Foundations
+- [ ] Icon font resource + `IconButton` style.
+- [ ] Dark `ContextMenu` / `MenuItem` styles (icons, submenus, danger item).
+- [ ] `ToastHost` and `DialogHost`.
+- [ ] Hover **"⋯" button** on poster cards and Continue Watching tiles.
+- [ ] `LibraryStore` holds the files; views bind to it.
+
+**Done when:** right-click and "⋯" open the same styled menu on both card types, and a test toast and dialog render correctly.
+
+### Phase 1 — Video actions
+Backend: trash columns, trash/restore endpoints, share links, `display_name` + `PATCH`.
+
+- [ ] **Card menu**, in this order:
+  Play · Play from beginning · ─ · Add to playlist › · Add to collection › · Favourite · Mark as watched · ─ · Copy share link › · Download to PC · ─ · Details · Rename · ─ · Delete
+  (the playlist, collection, favourite and watched items appear once their phases ship)
+- [ ] **Download to PC** — save dialog (remembers the last folder) → `DownloadManager`. A progress toast and Downloads page with cancel and retry. "Open folder" when done. Resumes after a network drop.
+- [ ] **Copy share link** — submenu: *24 hours · 7 days · 30 days · Custom…* and a *Allow download* toggle. Copies the URL and shows a "Link copied" toast. The Details panel lists active links with **Revoke**.
+- [ ] **Copy download link** — same, but copies the `/s/:token/download` URL.
+- [ ] **Delete** — confirmation dialog with thumbnail, title and size ("Moves to Trash. Permanently deleted after 30 days."). Then a "Moved to Trash — Undo" toast. Shift+Delete or "Delete permanently" skips the trash, with a stronger warning.
+- [ ] **Trash page** — restore, delete permanently, empty Trash, days left until purge.
+- [ ] **Details panel** — name, original file name, size, date added, source URL, duration, resolution, video/audio codecs, audio and subtitle languages.
+- [ ] **Rename** — dialog that sets `display_name`; "Reset to original" option.
+- [ ] **Multi-select** — a checkbox on hover (or Ctrl+click / Shift+click). A bottom action bar shows *N selected · Download · Add to playlist · Delete · Clear*.
+- [ ] Keyboard: `Enter` play, `Delete` trash, `Ctrl+C` copy share link (24h), `Ctrl+A` select all, `Esc` clear selection.
+
+**Done when:** a video can be downloaded, shared with an expiring link that opens in a browser while logged out, trashed, restored and permanently deleted. Everything shows up the same way after restarting the app.
+
+### Phase 2 — Watch state on the server
+Backend: `file_state`, state endpoints, import endpoint, `?include=state`.
+
+- [ ] `ProgressSync` replaces `WatchProgressStore`. Continue Watching, the hero and the resume prompt read server state.
+- [ ] Offline queue + flush on reconnect (works with the existing reconnect logic in `PlayerView`).
+- [ ] One-time import of `progress.json` (section 4).
+- [ ] **Mark as watched / unwatched**, and a watched tick on cards.
+- [ ] **Favourite** toggle → "My List" row on Home.
+- [ ] "Remove from Continue Watching" calls the server.
+
+**Done when:** you watch 10 minutes on PC A, open PC B, and Continue Watching resumes at the same spot. Pulling the network cable mid-video loses at most ~15s of progress after reconnecting.
+
+### Phase 3 — Browse and sort videos into groups
+Client-only (uses data from Phases 1–2).
+
+- [ ] **Left sidebar:** Home · Movies · TV Shows · Audio · My List · Playlists · Collections · Downloads · Trash, with a storage bar at the bottom.
+- [ ] **Automatic sorting into types:** extend `TitleParser` to detect episodes (`S01E02`, `1x02`, `Episode 5`, `EP05`) → *TV Shows*. Video files that aren't episodes → *Movies*. `audio/*` → *Audio*.
+- [ ] **Series view:** one card per show → a show page with seasons as tabs, episode list with progress, "Resume S01E04" button.
+- [ ] **Filter chips:** Language · Quality · Year · Watched/Unwatched · Size.
+- [ ] **Sort:** Recently added · Name · Year · Size · Last watched.
+- [ ] **Grid / list toggle.** The list view is a dense table (title, duration, size, quality, languages, added) for managing many files.
+- [ ] Home rows: Continue Watching · My List · Recently Added · one row per recent collection.
+- [ ] Search also covers display names, languages and collection names, with results grouped by type.
+
+**Done when:** a mixed library splits into Movies, TV Shows and Audio with no manual work, and episodes of a show appear under one show card in the right order.
+
+### Phase 4 — Collections and playlists
+Backend: `lists`, `list_items`, list endpoints.
+
+- [ ] **Collections:** create, rename, delete, set the cover. "Add to collection ›" submenu shows ticks + "New collection…". Collection page = grid of its videos.
+- [ ] **Playlists:** create from the menu or from a multi-selection. Playlist page with drag-to-reorder, total duration, **Play all**, **Shuffle**.
+- [ ] **Player queue:** next/previous buttons, an "Up Next" side panel, repeat (off / all / one), shuffle.
+- [ ] **Auto-play next:** at the end of an episode or playlist item, a 5-second "Up next" countdown card with *Play now* / *Cancel*.
+- [ ] Optional **smart collections** (saved filters, e.g. "Hindi 1080p", "Unwatched movies"). Stored as a JSON filter on `lists`; needs an extra `kind`.
+
+**Done when:** a playlist made on PC A plays in the same order on PC B, and auto-advances through to the end.
+
+### Phase 5 — Extras (pick and choose)
+- [ ] **Add from URL** — paste a link → `POST /api/jobs`, live progress from `/api/jobs/events`, and the new file appears in the library when done.
+- [ ] **Upload from PC** — drag files onto the window → resumable upload via `/api/uploads`.
+- [ ] **Storage bar** — `GET /api/jobs/usage` (shows trash usage separately).
+- [ ] **Offline mode** — play downloaded videos straight from disk when the server is unreachable, then sync their progress once back online.
+- [ ] **Mini player** — always-on-top, resizable picture-in-picture window.
+- [ ] **Per-video memory** — remember the chosen audio track, subtitle track and volume for each video, and the preferred languages for each series (also stored in `file_state` / list metadata).
+- [ ] **Subtitle downloads** — search and fetch subtitles for the current video.
+- [ ] **Thumbnails on the server** — cache generated posters on the server so they aren't recomputed on every PC.
+- [ ] **Settings page** — server URL, default download folder, default share-link expiry, auto-play next on/off, trash retention view, cache size, sign out.
+- [ ] **Keyboard shortcut sheet** (`?`).
+- [ ] **Watch history page** — everything watched, newest first, with "clear history".
+
+---
+
+## 6. Open questions
+
+1. **Default share-link expiry:** 24h, 7 days, or ask every time? (Proposal: 7 days, with a submenu for others.)
+2. **Should share links allow downloading by default,** or streaming only?
+3. **Trash retention:** 30 days OK?
+4. **Multiple users on one server:** today files are strictly per user. Should collections or playlists ever be shareable between accounts? (Not planned; it affects the `file_state` key.)
+5. **Rename:** display-name only (planned), or also rename the file the download saves as? (Proposal: downloads use the display name.)
+6. **Web app:** update it in step with each phase, or after the Windows app is done?
+
+---
+
+## 7. Suggested order of work
+
+1. Phase 0 (app only).
+2. Backend migration `004` — all tables at once, endpoints added per phase.
+3. Phase 1 → Phase 2 → Phase 3 → Phase 4 → Phase 5 items as wanted.
+
+Phase 2 can be moved ahead of Phase 1 if syncing resume points matters more
+than video actions right now. The two don't depend on each other.
