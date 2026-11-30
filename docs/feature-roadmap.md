@@ -1,6 +1,6 @@
 # Link Cloud Player — Feature Roadmap
 
-Status: **planning** · Created 2026-11-30
+Status: **planned, decisions agreed (section 6)** · Created 2026-11-30
 
 This document is the plan for the next round of features in the Windows player
 (`LinkCloudPlayer`) and the backend changes in `link-cloud` that they need.
@@ -213,11 +213,11 @@ more than **30 days** ago.
 **Share links**
 | Method & path | Body | Result |
 |---|---|---|
-| `POST /api/files/:id/share` | `{ expires_in: '1h'\|'24h'\|'7d'\|'30d', allow_download }` | `{ id, url, download_url, expires_at }`. The raw token is returned only here. |
+| `POST /api/files/:id/share` | `{ expires_in: '24h'\|'7d'\|'30d'\|<custom seconds>, allow_download }`. Defaults: `7d`, `allow_download: true`. | `{ id, url, download_url, expires_at }`. The raw token is returned only here. |
 | `GET /api/shares` | `?file_id=` | Active links (no tokens). |
 | `DELETE /api/shares/:id` | — | Revoke. |
 | `GET /s/:token` | **public** | Streams inline with Range support (reuses `fileController.stream` logic). 404 if expired, revoked or trashed. |
-| `GET /s/:token/download` | **public** | Download with `Content-Disposition: attachment`, if `allow_download`. |
+| `GET /s/:token/download` | **public** | Download with `Content-Disposition: attachment`, if `allow_download`. The file name is the display name, if set. |
 
 Tokens: 32 random bytes, base64url. They're looked up by `sha256(token)`, so a
 database leak doesn't leak working links. Public routes get their own rate
@@ -228,7 +228,10 @@ limiter (`middleware/rateLimit.js`), and every hit increments `hits`.
 - `/api/uploads` — "Upload from PC".
 - `GET /api/jobs/usage` — storage bar.
 
-### 3.3 Web app follow-ups (optional, after the Windows app)
+### 3.3 Web app follow-ups (after the Windows app is done — decision 6)
+`GET /api/files/:id/download` should also switch to the display name in
+Phase 1, since that's a one-line backend change and keeps the web app's
+downloads consistent.
 `frontend/src/components/FileList.jsx`, `VideoPlayer.jsx` and `MediaPlayer.jsx`
 can adopt the same endpoints, so resume points, playlists and the trash behave
 the same in the browser.
@@ -282,14 +285,14 @@ Backend: trash columns, trash/restore endpoints, share links, `display_name` + `
   Play · Play from beginning · ─ · Add to playlist › · Add to collection › · Favourite · Mark as watched · ─ · Copy share link › · Download to PC · ─ · Details · Rename · ─ · Delete
   (the playlist, collection, favourite and watched items appear once their phases ship)
 - [ ] **Download to PC** — save dialog (remembers the last folder) → `DownloadManager`. A progress toast and Downloads page with cancel and retry. "Open folder" when done. Resumes after a network drop.
-- [ ] **Copy share link** — submenu: *24 hours · 7 days · 30 days · Custom…* and a *Allow download* toggle. Copies the URL and shows a "Link copied" toast. The Details panel lists active links with **Revoke**.
+- [ ] **Copy share link** — clicking it copies a **7-day** link straight away. The submenu offers *24 hours · 7 days · 30 days · Custom…* and an *Allow download* toggle (on by default). Copies the URL and shows a "Link copied" toast. The Details panel lists active links with **Revoke**.
 - [ ] **Copy download link** — same, but copies the `/s/:token/download` URL.
 - [ ] **Delete** — confirmation dialog with thumbnail, title and size ("Moves to Trash. Permanently deleted after 30 days."). Then a "Moved to Trash — Undo" toast. Shift+Delete or "Delete permanently" skips the trash, with a stronger warning.
 - [ ] **Trash page** — restore, delete permanently, empty Trash, days left until purge.
 - [ ] **Details panel** — name, original file name, size, date added, source URL, duration, resolution, video/audio codecs, audio and subtitle languages.
-- [ ] **Rename** — dialog that sets `display_name`; "Reset to original" option.
+- [ ] **Rename** — dialog that sets `display_name`; "Reset to original" option. Downloads then save under the new name (`<display name>.<original extension>`).
 - [ ] **Multi-select** — a checkbox on hover (or Ctrl+click / Shift+click). A bottom action bar shows *N selected · Download · Add to playlist · Delete · Clear*.
-- [ ] Keyboard: `Enter` play, `Delete` trash, `Ctrl+C` copy share link (24h), `Ctrl+A` select all, `Esc` clear selection.
+- [ ] Keyboard: `Enter` play, `Delete` trash, `Ctrl+C` copy share link (7 days), `Ctrl+A` select all, `Esc` clear selection.
 
 **Done when:** a video can be downloaded, shared with an expiring link that opens in a browser while logged out, trashed, restored and permanently deleted. Everything shows up the same way after restarting the app.
 
@@ -345,14 +348,24 @@ Backend: `lists`, `list_items`, list endpoints.
 
 ---
 
-## 6. Open questions
+## 6. Decisions (agreed 2026-11-30)
 
-1. **Default share-link expiry:** 24h, 7 days, or ask every time? (Proposal: 7 days, with a submenu for others.)
-2. **Should share links allow downloading by default,** or streaming only?
-3. **Trash retention:** 30 days OK?
-4. **Multiple users on one server:** today files are strictly per user. Should collections or playlists ever be shareable between accounts? (Not planned; it affects the `file_state` key.)
-5. **Rename:** display-name only (planned), or also rename the file the download saves as? (Proposal: downloads use the display name.)
-6. **Web app:** update it in step with each phase, or after the Windows app is done?
+| # | Question | Decision |
+|---|---|---|
+| 1 | Default share-link expiry | **7 days.** The "Copy share link" submenu also offers 24 hours, 30 days and Custom. |
+| 2 | Can people with a share link download the video? | **Yes, by default** (`allow_download = 1`). An "Allow download" switch turns it off for a link. |
+| 3 | Trash retention | **30 days**, then permanently deleted by the sweep. Trashed files still count against storage until then. |
+| 4 | Multiple accounts | **Keep every account separate. No sharing between accounts.** In practice there is one account (the admin); see the note below. `file_state` stays keyed by `file_id` alone. |
+| 5 | Rename vs. download file name | **Downloads use the display name** (plus the original extension), e.g. `Sita Ramam.mkv`. Falls back to the original name when no display name is set. Applies to "Download to PC" and to share-link downloads (`Content-Disposition`). |
+| 6 | Web app | **Later**, once the Windows app phases are done (see 3.3). The backend endpoints are built so the web app can adopt them unchanged. |
+
+**Note on accounts:** link-cloud already has accounts. Every file has an
+owner (`files.user_id`), and `/api/files` only returns the logged-in user's
+files. The first account to register becomes the admin; after that,
+registration is closed unless `ALLOW_REGISTRATION` is enabled. So today there is
+one account, and all playlists, collections, resume points, Trash and share
+links in this plan belong to it and follow it to any PC that logs in. No
+account work is needed for this roadmap.
 
 ---
 
