@@ -58,6 +58,11 @@ public partial class PlayerControlsWindow : Window
     private readonly List<(double Byte, double Time)> _timeAnchors = [];
     private long? _anchorSeekMs;   // seek waiting for its request to show up
     private int _anchorRequestId;  // proxy request id when that seek was made
+    private long? _anchorKeyframeMs; // earliest time VLC reported since that seek's request opened
+    private long _anchorOldMs;       // playback time just before the seek
+    // VLC restarts decoding at the keyframe before the seek target; no
+    // sensible encode puts keyframes further apart than this.
+    private const long MaxKeyframeGapMs = 15_000;
     private long _lastDownloaded;
     private DateTime _lastSpeedSample = DateTime.UtcNow;
     private double _speedBps;
@@ -411,6 +416,7 @@ public partial class PlayerControlsWindow : Window
 
     private void OnTimeChanged(object? sender, MediaPlayerTimeChangedEventArgs e) => OnUi(() =>
     {
+        NoteKeyframeTime(e.Time);
         if (e.Time != _lastSeenTime)
         {
             _lastSeenTime = e.Time;
@@ -538,13 +544,33 @@ public partial class PlayerControlsWindow : Window
         if (_proxy is null) return;
         _anchorSeekMs = ms;
         _anchorRequestId = _proxy.NewestRequest.Id;
+        _anchorKeyframeMs = null;
+        _anchorOldMs = _mediaPlayer.Time; // still the old position: called before the seek is applied
+    }
+
+    // VLC can't start decoding at the seek target itself, only at the
+    // keyframe before it, and that keyframe is where its new request starts.
+    // From there it decodes forward to the target, and the times it reports
+    // meanwhile start at the keyframe. The lowest time reported after the new
+    // request opened is therefore the keyframe's time, which is the right
+    // partner for the request's first byte (the seek target is up to a
+    // keyframe gap later).
+    private void NoteKeyframeTime(long ms)
+    {
+        if (_anchorSeekMs is not long seekMs || _proxy is null) return;
+        if (_proxy.NewestRequest.Id == _anchorRequestId) return; // seek not reading yet
+        if (ms > seekMs || ms < seekMs - MaxKeyframeGapMs) return;
+        // A report still from before the seek, delivered late (a +10 s skip
+        // puts the old position inside the window above).
+        if (Math.Abs(ms - _anchorOldMs) < 1500) return;
+        if (_anchorKeyframeMs is not long known || ms < known) _anchorKeyframeMs = ms;
     }
 
     // Once VLC is playing from the seek target, the newest request is the
-    // one it opened for that spot, so its first byte is where the target is.
-    // (Before that, VLC may still be reading the file's header or index.)
-    // A seek inside what VLC already holds makes no new request, and gives
-    // no anchor.
+    // one it opened for that spot, so its first byte is where the keyframe
+    // before the target is. (Before that, VLC may still be reading the
+    // file's header or index.) A seek inside what VLC already holds makes no
+    // new request, and gives no anchor.
     private void TryAddTimeAnchor()
     {
         if (_anchorSeekMs is not long seekMs || _proxy is null) return;
@@ -557,8 +583,15 @@ public partial class PlayerControlsWindow : Window
         _anchorSeekMs = null;
         if (time > seekMs + 20_000) return; // too long ago to be sure which request it was
 
+        // The keyframe's time when VLC reported it, otherwise the seek target
+        // (off by at most one keyframe gap).
+        var anchorMs = _anchorKeyframeMs ?? seekMs;
+        AppLog.Write("stream.log",
+            $"seek bar anchor: seek to {seekMs / 1000.0:0.0}s, keyframe at " +
+            (_anchorKeyframeMs is long k ? $"{k / 1000.0:0.0}s" : "unknown (using seek time)") +
+            $", byte {startByte}");
         var b = (double)startByte / _proxy.Length;
-        var t = (double)seekMs / lengthMs;
+        var t = (double)anchorMs / lengthMs;
         // Sanity check: bitrate varies, but not by this much over a whole file.
         if (t <= 0 || t >= 1 || b <= 0 || Math.Abs(b - t) > 0.15) return;
         // Drop old anchors this one contradicts (and near-duplicates), keeping the map increasing.
