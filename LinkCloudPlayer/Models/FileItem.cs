@@ -34,7 +34,11 @@ public class FileItem
     [JsonPropertyName("purge_at")]
     public DateTime? PurgeAt { get; set; }
 
-    public bool HasDisplayName => !string.IsNullOrWhiteSpace(DisplayName);
+    /// <summary>Watch state, when listed with <c>?include=state</c> (null = never played or marked).</summary>
+    [JsonPropertyName("state")]
+    public FileState? State { get; set; }
+
+    public bool HasDisplayName =>!string.IsNullOrWhiteSpace(DisplayName);
 
     /// <summary>
     /// File name to save a download under: the display name plus the original

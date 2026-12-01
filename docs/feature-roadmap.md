@@ -1,6 +1,6 @@
 # Link Cloud Player — Feature Roadmap
 
-Status: **Phase 0 and Phase 1 done; Phase 2 next** · Decisions agreed (section 6) · Created 2026-11-30 · Updated 2026-12-01
+Status: **Phases 0–2 done; Phase 3 next** · Decisions agreed (section 6) · Created 2026-11-30 · Updated 2026-12-01
 
 This document is the plan for the next round of features in the Windows player
 (`LinkCloudPlayer`) and the backend changes in `link-cloud` that they need.
@@ -13,15 +13,15 @@ later, in the web app.
 
 ---
 
-## 1. Where we are today (after Phase 1)
+## 1. Where we are today (after Phase 2)
 
 ### Windows app
 | Area | Current state |
 |---|---|
-| Library | `GET /api/files` held in `LibraryStore`, poster grid ("My Library") + compact "Continue Watching" tiles + hero banner. Search box. |
+| Library | `GET /api/files?include=state` held in `LibraryStore`: hero banner, compact "Continue Watching" tiles, "My List" row, poster grid ("My Library") with a watched tick. Search box. |
 | Player | LibVLC, audio/subtitle tracks, seek previews, stream cache proxy (`StreamCacheProxy.cs`). |
-| Resume points | **Still local only** — `%LocalAppData%\LinkCloudPlayer\progress.json` via `WatchProgressStore.cs`, keyed by file id only (not by user or server). Phase 2 fixes this. |
-| Card actions | Full Phase 1 menu (right-click or hover "⋯"): play, share links, download, details, rename, delete. Multi-select with a bottom action bar. |
+| Watch state | **On the server** (`file_state`) via `ProgressSync.cs`: resume points, watched, favourite. Changes made offline are queued per server and user and sent later. The old local `progress.json` is imported once. |
+| Card actions | Full menu (right-click or hover "⋯"): play, My List, mark as watched, share links, download, details, rename, delete. Multi-select with a bottom action bar. |
 | Side panels | Details, Downloads and Trash (`Views/Panels/`), opened from the card menu and header buttons. |
 | Icons | Segoe Fluent Icons via `Glyphs.cs` for new UI; older `Path` geometries remain in `LibraryView.xaml`. |
 
@@ -29,7 +29,8 @@ later, in the web app.
 | Endpoint | Used by app? | Notes |
 |---|---|---|
 | `POST /api/auth/login`, `GET /api/auth/me` | yes | Cookie JWT, 7-day expiry. |
-| `GET /api/files` | yes | Per-user list, excludes trashed files, includes `display_name`. |
+| `GET /api/files` | yes | Per-user list, excludes trashed files, includes `display_name`; `?include=state` adds watch state. |
+| `PUT`/`PATCH /api/files/:id/state`, `POST /api/state/import` | yes | Watch state (Phase 2). |
 | `GET /api/files/:id/stream` | yes | Accepts cookie **or** `?token=`. |
 | `GET /api/files/:id/download` | yes | Cookie auth, Range support; file name is the display name if set. |
 | `PATCH /api/files/:id`, `DELETE /api/files/:id`, Trash, bulk | yes | DELETE now moves to the Trash; `?permanent=1` deletes for good. |
@@ -39,11 +40,12 @@ later, in the web app.
 
 Schema changes go in `backend/src/db/migrations/NNN_name.sql` (applied by
 `npm run db:migrate`) **and** are mirrored into `backend/src/db/schema.sql`
-for fresh installs. The latest migration is `004_library_features.sql`
-(it already creates every table in 3.1, including those for Phases 2 and 4).
+for fresh installs. The latest migration is `005_file_state_sync.sql`
+(adds `file_state.progress_updated_at`); `004_library_features.sql` created
+every table in 3.1, including the ones for Phase 4.
 
 ### Known gaps / problems
-1. Resume points don't sync, and can mix between accounts/servers on one PC. *(Phase 2)*
+1. ~~Resume points don't sync, and can mix between accounts/servers on one PC.~~ **Fixed in Phase 2** — state lives on the server.
 2. ~~The only "link" the app could build embedded the user's full 7-day JWT.~~
    **Fixed in Phase 1** — "Copy share link" uses scoped share-link tokens.
    `BuildStreamUrl` still embeds the JWT and must stay internal to the player
@@ -115,6 +117,7 @@ CREATE TABLE IF NOT EXISTS file_state (
   watched         TINYINT(1) NOT NULL DEFAULT 0,
   favorite        TINYINT(1) NOT NULL DEFAULT 0,
   last_watched_at TIMESTAMP NULL,
+  progress_updated_at DATETIME(3) NULL,      -- client time of the last resume-point write (added by 005)
   updated_at      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   FOREIGN KEY (file_id) REFERENCES files(id) ON DELETE CASCADE
 );
@@ -169,6 +172,7 @@ ALTER TABLE files
 ```
 
 Notes:
+- `progress_updated_at` (migration `005_file_state_sync.sql`) holds the *client's* timestamp of the last resume-point write, for last-write-wins. `updated_at` is the server's own "row changed" time and can't be used for that.
 - If a file is ever shared between users later, `file_state` becomes `(user_id, file_id)` — not needed now.
 - Trashed files still count against the storage quota until purged. That is the honest behaviour, and the usage bar should say so.
 - A file that is in the trash disappears from lists and share links stop working, but the rows are kept so a restore brings everything back.
@@ -181,7 +185,7 @@ through the existing `findOwned` pattern.
 **Files**
 | Method & path | Body / query | Result |
 |---|---|---|
-| `GET /api/files` | `?include=state` | Adds `display_name`, and with `include=state`, each file's `state` (`position_ms`, `duration_ms`, `watched`, `favorite`, `last_watched_at`). Excludes trashed files. |
+| `GET /api/files` | `?include=state` | Adds `display_name`, and with `include=state`, each file's `state` (`position_ms`, `duration_ms`, `watched`, `favorite`, `last_watched_at`, `progress_updated_at`), or `null` if never played or marked. Excludes trashed files. `PATCH /:id` (rename) and `POST /:id/restore` also return the file's `state`. |
 | `PATCH /api/files/:id` | `{ display_name }` | Rename (display only; the file on disk keeps its name). `null` resets it. |
 | `DELETE /api/files/:id` | — | **Changes meaning:** moves the file to Trash (`deleted_at = NOW()`). |
 | `DELETE /api/files/:id?permanent=1` | — | Real delete (old behaviour). |
@@ -196,10 +200,10 @@ more than **30 days** ago.
 **Watch state**
 | Method & path | Body | Result |
 |---|---|---|
-| `PUT /api/files/:id/state` | `{ position_ms, duration_ms, client_updated_at }` | Upsert resume point. **Last-write-wins** on `client_updated_at`, so an older offline write can't overwrite a newer one. Past 95% the file is marked `watched=1` and its position is reset to 0. |
-| `PATCH /api/files/:id/state` | `{ watched?, favorite? }` | Toggle flags. |
-| `DELETE /api/files/:id/state/progress` | — | "Remove from Continue Watching". |
-| `POST /api/state/import` | `{ items: [{ file_id, position_ms, duration_ms, updated_at }] }` | One-time upload of the old local `progress.json`; never overwrites newer server data. |
+| `PUT /api/files/:id/state` | `{ position_ms, duration_ms, client_updated_at, last_watched_at? }` | Upsert resume point. **Last-write-wins** on `client_updated_at` (clamped to the server's clock, so a PC with a fast clock can't lock others out), so an older offline write can't overwrite a newer one. Past 95% the file is marked `watched=1` and its position is reset to 0. `position_ms: 0` clears the resume point (the app uses this for "Remove from Continue Watching"). `last_watched_at` is only sent by Undo, to put a video back in its old place in Continue Watching. Returns `{ state }` — the other PC's, if this write was older. |
+| `PATCH /api/files/:id/state` | `{ watched?, favorite?, client_updated_at? }` | Toggle flags. Marking watched **or** unwatched also clears the resume point. Returns `{ state }`. |
+| `DELETE /api/files/:id/state/progress` | `{ client_updated_at? }` | "Remove from Continue Watching" (same as a `PUT` with position 0). For the web app; the Windows app uses the `PUT`. |
+| `POST /api/state/import` | `{ items: [{ file_id, position_ms, duration_ms, updated_at }] }` | One-time upload of the old local `progress.json`; skips files that aren't the user's or are trashed, and never overwrites newer server data. Max 1000 items; the app sends batches of 150 (the server's JSON body limit is 32 KB). |
 
 **Collections & playlists**
 | Method & path | Body | Result |
@@ -251,13 +255,13 @@ Pieces in `LinkCloudPlayer` (✅ = built, ⏳ = later phase):
 
 | Piece | Status | Responsibility |
 |---|---|---|
-| `Services/ApiClient.cs` (extended) | ✅ Phase 1 endpoints · ⏳ state/lists | Typed methods for every endpoint above. |
-| `Services/LibraryStore.cs` | ✅ files · ⏳ state + lists | Single in-memory source of truth: files + state + lists. Raises change events so the hero, Continue Watching, grid, sidebar counts and open panels all refresh together. Also does rename/trash/restore/delete. |
-| `Services/ProgressSync.cs` | ⏳ Phase 2 | Replaces `WatchProgressStore`. While playing it sends `PUT …/state` every ~15s and on pause/seek/stop/close. Writes that fail go into an **offline queue** (`%LocalAppData%\LinkCloudPlayer\<server-host>\<user-id>\pending-state.json`) that is flushed on reconnect. |
+| `Services/ApiClient.cs` (extended) | ✅ Phase 1–2 endpoints · ⏳ lists | Typed methods for every endpoint above. |
+| `Services/LibraryStore.cs` | ✅ files + state · ⏳ lists | Single in-memory source of truth: files + state + lists. Raises change events so the hero, Continue Watching, grid, sidebar counts and open panels all refresh together. Also does rename/trash/restore/delete. |
+| `Services/ProgressSync.cs` | ✅ | Replaced `WatchProgressStore`. Applies every change locally at once, then sends it. While playing it sends `PUT …/state` at most every ~15s, and straight away on pause, seek, end and close. Every change goes through an **offline queue** on disk (`%LocalAppData%\LinkCloudPlayer\<server-host>\<user-id>\pending-state.json`). The queue is sent right away, retried every 30s while it fails, and sent again on the next library refresh or app start. On 401 it signs in again with the saved login. Also does the one-time `progress.json` import. |
 | `Services/DownloadManager.cs` | ✅ | Queue of downloads to disk: progress, speed, cancel, retry, resume after interruption (HTTP Range, `<name>.<file id>.lcpart`), "Show in folder". |
 | `Services/AppSettings.cs` | ✅ | `settings.json`: last download folder, share-link "Allow download" default. |
 | `Services/ClipboardHelper.cs` | ✅ | Clipboard writes that retry when another app holds the clipboard. |
-| `Services/LocalCache.cs` | ⏳ Phase 2 | Per-server, per-user cache folder for the last library snapshot (fast start, offline view) and the migration marker. |
+| `Services/LocalCache.cs` | ⏳ Phase 5 (offline mode) | Last library snapshot per server and user (fast start, offline view). Phase 2 needed only the per-server/user folder for the offline queue, which `ProgressSync` creates itself, and the import marker is the renamed `progress.imported.json`. |
 | `Themes/Controls.xaml` | ✅ | Icon font, `IconButton` style, dark menu styles, panel buttons. |
 | `Views/Controls/` | ✅ `Glyphs`, `MenuBuilder`, `ToastHost`, `DialogHost`, `SidePanel` · ⏳ `Sidebar` (Phase 3) | Shared UI building blocks. |
 | `Views/Panels/DetailsPanel.xaml` | ✅ details + share links · ⏳ lists it belongs to | File details + technical info (via `MediaInfoService`) + share links with Revoke. |
@@ -270,9 +274,13 @@ On the first login after the update:
 1. Read `progress.json`.
 2. `POST /api/state/import` with every entry whose `file_id` exists in this user's `GET /api/files`.
 3. On success, rename it to `progress.imported.json`. It stays as a backup and is never read again.
+   If **none** of its entries match this user's files it is left in place,
+   since it may belong to another account or server. (The old file has no
+   server in it, so ids that happen to exist on a different server would be
+   imported there. This is accepted, since there is one server in practice.)
 
-This runs per server and user, so a second account on the same PC doesn't import
-the first account's history.
+Only entries whose file id belongs to the signed-in user are sent, so a second
+account on the same PC doesn't import the first account's history.
 
 ---
 
@@ -319,12 +327,20 @@ The web app's Delete now moves files to the Trash too (its confirm text says so)
 ### Phase 2 — Watch state on the server
 Backend: `file_state`, state endpoints, import endpoint, `?include=state`.
 
-- [ ] `ProgressSync` replaces `WatchProgressStore`. Continue Watching, the hero and the resume prompt read server state.
-- [ ] Offline queue + flush on reconnect (works with the existing reconnect logic in `PlayerView`).
-- [ ] One-time import of `progress.json` (section 4).
-- [ ] **Mark as watched / unwatched**, and a watched tick on cards.
-- [ ] **Favourite** toggle → "My List" row on Home.
-- [ ] "Remove from Continue Watching" calls the server.
+- [x] `ProgressSync` replaces `WatchProgressStore`. Continue Watching, the hero and the resume prompt read server state (`GET /api/files?include=state`).
+- [x] Offline queue + flush on reconnect. It sits under `PlayerView` and doesn't depend on its stream reconnect: queued changes are saved to disk and retried every 30s, on refresh and on the next start.
+- [x] One-time import of `progress.json` (section 4).
+- [x] **Mark as watched / unwatched** (card menu and multi-select menu, with Undo that brings back the resume point), and a green watched tick in the top-right of poster cards (the "⋯" button takes its place on hover). Playing past 95% marks a video watched too.
+- [x] **Favourite** toggle: "Add to My List" / "Remove from My List" (also for a multi-selection, with Undo) → a "My List" row on Home, between Continue Watching and My Library.
+- [x] "Remove from Continue Watching" calls the server (and its Undo puts the video back in the same place).
+
+Backend (link-cloud): migration `005_file_state_sync.sql`, `controllers/stateController.js`
+(`PUT`/`PATCH /api/files/:id/state`, `DELETE /api/files/:id/state/progress`,
+`POST /api/state/import` in `routes/state.js`), `?include=state` on `GET /api/files`.
+
+Known limits:
+- A PC that already has the app open picks up another PC's progress when the library refreshes (Refresh button or next start), not live.
+- Seeking back to under 30s and closing keeps the older resume point (unchanged from before; it protects "Play from beginning").
 
 **Done when:** you watch 10 minutes on PC A, open PC B, and Continue Watching resumes at the same spot. Pulling the network cable mid-video loses at most ~15s of progress after reconnecting.
 

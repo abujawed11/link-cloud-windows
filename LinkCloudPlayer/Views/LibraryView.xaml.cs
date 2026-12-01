@@ -10,7 +10,7 @@ using LinkCloudPlayer.Views.Controls;
 namespace LinkCloudPlayer.Views;
 
 /// <summary>
-/// Home screen: hero, Continue Watching, the library grid. Video actions
+/// Home screen: hero, Continue Watching, My List, the library grid. Video actions
 /// (menu, share, download, delete, rename, multi-select, panels) are in
 /// LibraryView.Actions.cs.
 /// </summary>
@@ -101,6 +101,10 @@ public partial class LibraryView : UserControl
         var continueCards = _store.ContinueWatching.ToList();
         ContinueList.ItemsSource = continueCards;
         ContinueSection.Visibility = !searching && continueCards.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+
+        var favoriteCards = _store.Favorites.ToList();
+        FavoritesList.ItemsSource = favoriteCards;
+        FavoritesSection.Visibility = !searching && favoriteCards.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
 
         _heroCard = continueCards.FirstOrDefault() ?? _store.Cards.FirstOrDefault(c => c.File.IsVideo);
         if (!searching && _heroCard is not null) ShowHero(_heroCard);

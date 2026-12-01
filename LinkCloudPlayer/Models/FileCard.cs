@@ -68,10 +68,28 @@ public class FileCard : INotifyPropertyChanged
         set { _thumbnail = value; RaiseAll(); }
     }
 
-    public WatchProgress? Progress
+    public WatchProgress? Progress => _progress;
+
+    /// <summary>Marked as watched, or played past 95% (on any PC).</summary>
+    public bool IsWatched { get; private set; }
+
+    /// <summary>In "My List".</summary>
+    public bool IsFavorite { get; private set; }
+
+    /// <summary>Takes the file's watch state (resume point, watched, favourite).</summary>
+    public void ApplyState(FileState? state)
     {
-        get => _progress;
-        set { _progress = value; RaiseAll(); }
+        _progress = state is { PositionMs: > 0 }
+            ? new WatchProgress
+            {
+                PositionMs = state.PositionMs,
+                DurationMs = state.DurationMs,
+                UpdatedAt = state.LastWatchedAt ?? state.ProgressUpdatedAt ?? DateTime.MinValue,
+            }
+            : null;
+        IsWatched = state?.Watched == true;
+        IsFavorite = state?.Favorite == true;
+        RaiseAll();
     }
 
     public bool HasThumbnail => _thumbnail is not null;

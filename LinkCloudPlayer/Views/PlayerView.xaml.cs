@@ -38,7 +38,8 @@ public partial class PlayerView : UserControl
     private readonly FileItem _file;
     private readonly long _startMs;
     private readonly string _title;
-    private readonly WatchProgressStore _progressStore;
+    private readonly ProgressSync _progressSync;
+    private long _lastSavedMs = -1;    // position at the last progress save, to spot seeks
     private readonly LibVLC _libVlc; // shared (PlayerEngine) - not disposed here
     private readonly Func<string> _originUrl; // builds it with the current login token
     private StreamCacheProxy? _proxy;
@@ -76,13 +77,13 @@ public partial class PlayerView : UserControl
     /// Built fresh each time, so a reconnect uses the current login token.</param>
     /// <param name="proxy">Local caching proxy, owned (and disposed) by this view from now on.</param>
     public PlayerView(FileItem file, string title, LibVLC libVlc, Func<string> originUrl, StreamCacheProxy? proxy,
-        long startMs, WatchProgressStore progressStore)
+        long startMs, ProgressSync progressSync)
     {
         InitializeComponent();
         _file = file;
         _startMs = startMs;
         _title = title;
-        _progressStore = progressStore;
+        _progressSync = progressSync;
         _libVlc = libVlc;
         _originUrl = originUrl;
         _proxy = proxy;
@@ -99,6 +100,7 @@ public partial class PlayerView : UserControl
         _mediaPlayer.EncounteredError += OnEncounteredError;
         _mediaPlayer.EndReached += OnEndReached;
         _mediaPlayer.TimeChanged += OnTimeChanged;
+        _mediaPlayer.Paused += OnPaused;
 
         // Kept alive (not disposed right after Play) so its read statistics
         // can drive the buffered-range estimate when there's no proxy.
@@ -106,7 +108,7 @@ public partial class PlayerView : UserControl
         _media = CreateMedia(startMs, []);
 
         _progressTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
-        _progressTimer.Tick += (_, _) => SaveProgress();
+        _progressTimer.Tick += (_, _) => SaveProgress(force: false);
 
         Loaded += OnLoaded;
         Unloaded += (_, _) => Cleanup();
@@ -261,15 +263,29 @@ public partial class PlayerView : UserControl
         old.Dispose();
     }
 
-    private void OnEndReached(object? sender, EventArgs e) => Dispatcher.BeginInvoke(() =>
+    private void OnEndReached(object? sender, EventArgs e)
     {
-        _ended = true;
-        _progressStore.Remove(_file.Id);
+        var length = _mediaPlayer.Length;
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (_ended || _cleanedUp) return;
+            _ended = true;
+            _progressSync.MarkFinished(_file.Id, length);
+        });
+    }
+
+    // Saved straight away, so another PC sees where it was paused.
+    private void OnPaused(object? sender, EventArgs e) => Dispatcher.BeginInvoke(() =>
+    {
+        if (!_cleanedUp) SaveProgress(force: true);
     });
 
     // ───────────────────────── Watch progress ─────────────────────────
+    // Reported every few seconds; ProgressSync applies it locally at once and
+    // sends it to the server at most every ~15s, or straight away when
+    // forced (pause, seek, close).
 
-    private void SaveProgress()
+    private void SaveProgress(bool force)
     {
         if (_ended) return;
         var length = _mediaPlayer.Length;
@@ -278,7 +294,10 @@ public partial class PlayerView : UserControl
         // Under 30s isn't worth a Continue Watching entry - and must not
         // overwrite an older resume point after "Play from beginning".
         if (time < 30_000) return;
-        _progressStore.Update(_file.Id, time, length);
+        // A jump much bigger than one timer tick of playback is a seek.
+        var seeked = _lastSavedMs >= 0 && Math.Abs(time - _lastSavedMs) > _progressTimer.Interval.TotalMilliseconds + 10_000;
+        _lastSavedMs = time;
+        _progressSync.ReportPosition(_file.Id, time, length, force || seeked);
     }
 
     // ───────────────────────── Fullscreen ─────────────────────────
@@ -420,7 +439,7 @@ public partial class PlayerView : UserControl
         if (_cleanedUp) return;
         _cleanedUp = true;
 
-        SaveProgress();
+        SaveProgress(force: true);
         _progressTimer.Stop();
         if (_isFullscreen) ToggleFullscreen();
 
@@ -443,6 +462,7 @@ public partial class PlayerView : UserControl
         _mediaPlayer.EncounteredError -= OnEncounteredError;
         _mediaPlayer.EndReached -= OnEndReached;
         _mediaPlayer.TimeChanged -= OnTimeChanged;
+        _mediaPlayer.Paused -= OnPaused;
         _mediaPlayer.Stop();
         _mediaPlayer.Hwnd = IntPtr.Zero;
         _mediaPlayer.Dispose();

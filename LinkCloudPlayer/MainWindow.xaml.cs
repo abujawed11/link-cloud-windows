@@ -20,7 +20,7 @@ public partial class MainWindow : Window
     private MediaInfoService? _mediaInfo;
     private LibraryStore? _store;
     private DownloadManager? _downloads;
-    private readonly WatchProgressStore _progress = new();
+    private ProgressSync? _sync;
     private CancellationTokenSource? _openCts;
 
     public MainWindow()
@@ -31,6 +31,7 @@ public partial class MainWindow : Window
         {
             _downloads?.CancelAll();
             _mediaInfo?.Dispose();
+            _sync?.Dispose(); // anything not yet sent stays queued on disk for next time
         };
         ShowLogin();
     }
@@ -48,7 +49,9 @@ public partial class MainWindow : Window
         _mediaInfo?.Dispose();
         _mediaInfo = new MediaInfoService(apiClient.BuildStreamUrl);
         _store?.Dispose();
-        _store = new LibraryStore(apiClient, _mediaInfo, _progress);
+        _sync?.Dispose();
+        _sync = new ProgressSync(apiClient, user.Id, () => TryRenewSessionAsync(apiClient));
+        _store = new LibraryStore(apiClient, _mediaInfo, _sync);
 
         _downloads?.CancelAll();
         _downloads = new DownloadManager(apiClient, () => TryRenewSessionAsync(apiClient));
@@ -62,6 +65,8 @@ public partial class MainWindow : Window
             _downloads = null;
             _store?.Dispose();
             _store = null;
+            _sync?.Dispose();
+            _sync = null;
             _mediaInfo?.Dispose();
             _mediaInfo = null;
             _library = null;
@@ -83,7 +88,8 @@ public partial class MainWindow : Window
     //    so there is no blank frame or jump at the handoff.
     private async void OpenPlayer(FileItem file, string title, long startMs)
     {
-        if (_apiClient is null) return;
+        if (_apiClient is null || _sync is null) return;
+        var sync = _sync;
         _openCts?.Cancel();
         var cts = _openCts = new CancellationTokenSource();
         if (_mediaInfo is not null) _mediaInfo.Paused = true; // keep bandwidth for playback
@@ -138,7 +144,7 @@ public partial class MainWindow : Window
         // Hidden (not Collapsed): it is laid out and loaded, so its controls
         // overlay opens and draws its cover, but the native video surface
         // stays hidden until the loading screen is gone.
-        var player = new PlayerView(file, title, libVlc, () => apiClient.BuildStreamUrl(file.Id), proxy, startMs, _progress)
+        var player = new PlayerView(file, title, libVlc, () => apiClient.BuildStreamUrl(file.Id), proxy, startMs, sync)
         {
             Visibility = Visibility.Hidden,
         };

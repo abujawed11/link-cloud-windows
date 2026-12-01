@@ -46,9 +46,10 @@ public class ApiClient
         return body?.User;
     }
 
-    public async Task<List<FileItem>> GetFilesAsync()
+    /// <param name="includeState">Also return each file's watch state (Phase 2).</param>
+    public async Task<List<FileItem>> GetFilesAsync(bool includeState = false)
     {
-        var res = await _http.GetAsync("/api/files");
+        var res = await _http.GetAsync(includeState ? "/api/files?include=state" : "/api/files");
         await EnsureSuccess(res);
         var body = await res.Content.ReadFromJsonAsync<FilesEnvelope>()
             ?? throw new ApiException("Empty response from server");
@@ -127,6 +128,59 @@ public class ApiClient
         await EnsureSuccess(res);
     }
 
+    // ───────── Watch state (Phase 2) ─────────
+    // Each returns the state the server ended up with - which is another
+    // PC's, if this write was older (last-write-wins on clientUpdatedAt).
+    // "Remove from Continue Watching" is a PUT with position 0, so it goes
+    // through the same last-write-wins rule.
+
+    public async Task<FileState?> PutProgressAsync(int fileId, long positionMs, long durationMs,
+        DateTime clientUpdatedAt, DateTime? lastWatchedAt, CancellationToken ct)
+    {
+        var res = await _http.PutAsJsonAsync($"/api/files/{fileId}/state", new
+        {
+            position_ms = positionMs,
+            duration_ms = durationMs,
+            client_updated_at = clientUpdatedAt,
+            last_watched_at = lastWatchedAt,
+        }, ct);
+        return await ReadState(res, ct);
+    }
+
+    /// <summary>Sets watched and/or favourite; null leaves a flag as it is.</summary>
+    public async Task<FileState?> PatchStateAsync(int fileId, bool? watched, bool? favorite,
+        DateTime clientUpdatedAt, CancellationToken ct)
+    {
+        var body = new Dictionary<string, object> { ["client_updated_at"] = clientUpdatedAt };
+        if (watched is bool w) body["watched"] = w;
+        if (favorite is bool f) body["favorite"] = f;
+        var res = await _http.PatchAsJsonAsync($"/api/files/{fileId}/state", body, ct);
+        return await ReadState(res, ct);
+    }
+
+    public record ImportItem(
+        [property: JsonPropertyName("file_id")] int FileId,
+        [property: JsonPropertyName("position_ms")] long PositionMs,
+        [property: JsonPropertyName("duration_ms")] long DurationMs,
+        [property: JsonPropertyName("updated_at")] DateTime UpdatedAt);
+
+    /// <summary>One-time upload of the old local progress.json. Returns how many were imported.</summary>
+    public async Task<int> ImportProgressAsync(IReadOnlyCollection<ImportItem> items, CancellationToken ct)
+    {
+        var res = await _http.PostAsJsonAsync("/api/state/import", new { items }, ct);
+        await EnsureSuccess(res);
+        return (await res.Content.ReadFromJsonAsync<ImportEnvelope>(ct))?.Imported ?? 0;
+    }
+
+    private static async Task<FileState?> ReadState(HttpResponseMessage res, CancellationToken ct)
+    {
+        using (res)
+        {
+            await EnsureSuccess(res);
+            return (await res.Content.ReadFromJsonAsync<StateEnvelope>(ct))?.State;
+        }
+    }
+
     // ───────── Downloads ─────────
 
     /// <summary>
@@ -172,7 +226,7 @@ public class ApiClient
             if (!string.IsNullOrWhiteSpace(err?.Error)) message = err!.Error;
         }
         catch { /* body wasn't JSON - keep the generic message */ }
-        throw new ApiException(message) { StatusCode = res.StatusCode };
+        throw new ApiException(message) { StatusCode = res.StatusCode, ServerMessage = message };
     }
 
     private class UserEnvelope
@@ -205,6 +259,18 @@ public class ApiClient
         public List<ShareLink> Shares { get; set; } = [];
     }
 
+    private class StateEnvelope
+    {
+        [JsonPropertyName("state")]
+        public FileState? State { get; set; }
+    }
+
+    private class ImportEnvelope
+    {
+        [JsonPropertyName("imported")]
+        public int Imported { get; set; }
+    }
+
     private class ErrorEnvelope
     {
         [JsonPropertyName("error")]
@@ -215,4 +281,7 @@ public class ApiClient
 public class ApiException(string message) : Exception(message)
 {
     public HttpStatusCode? StatusCode { get; set; }
+
+    /// <summary>The server's "error" text, e.g. "File not found" (a missing file) vs "Not found" (no such route).</summary>
+    public string? ServerMessage { get; set; }
 }

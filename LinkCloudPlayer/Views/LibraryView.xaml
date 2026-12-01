@@ -188,6 +188,13 @@
                             <Border Grid.ColumnSpan="2" Background="#80808080" CornerRadius="2" />
                             <Border Grid.Column="0" Background="{StaticResource AccentBrush}" CornerRadius="2" />
                         </Grid>
+                        <!-- Watched tick (top-right; the "⋯" button takes its place on hover) -->
+                        <Border x:Name="WatchedBadge" Width="26" Height="26" CornerRadius="13" Background="#CC000000"
+                                HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,8,8,0"
+                                ToolTip="Watched" Visibility="Collapsed">
+                            <TextBlock Text="&#xE73E;" FontFamily="{StaticResource IconFont}" FontSize="13"
+                                       Foreground="#46D369" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
                         <!-- Outline while selected -->
                         <Border x:Name="SelectRing" CornerRadius="6" BorderThickness="3"
                                 BorderBrush="{StaticResource AccentBrush}" Visibility="Collapsed" />
@@ -209,6 +216,9 @@
                 </StackPanel>
             </Border>
             <DataTemplate.Triggers>
+                <DataTrigger Binding="{Binding IsWatched}" Value="True">
+                    <Setter TargetName="WatchedBadge" Property="Visibility" Value="Visible" />
+                </DataTrigger>
                 <DataTrigger Binding="{Binding IsSelecting, RelativeSource={RelativeSource AncestorType=UserControl}}" Value="True">
                     <Setter TargetName="SelectButton" Property="Visibility" Value="Visible" />
                 </DataTrigger>
@@ -218,6 +228,7 @@
                 </DataTrigger>
                 <Trigger SourceName="Card" Property="IsMouseOver" Value="True">
                     <Setter TargetName="MoreButton" Property="Visibility" Value="Visible" />
+                    <Setter TargetName="WatchedBadge" Property="Opacity" Value="0" />
                     <Setter TargetName="SelectButton" Property="Visibility" Value="Visible" />
                     <Trigger.EnterActions>
                         <BeginStoryboard>
@@ -426,6 +437,13 @@
                         <TextBlock Text="Continue Watching" Style="{StaticResource SectionHeader}" />
                         <ItemsControl x:Name="ContinueList" ItemTemplate="{StaticResource ContinueCardTemplate}"
                                       ItemsPanel="{StaticResource WrapPanelTemplate}" Margin="0,0,0,24" />
+                    </StackPanel>
+
+                    <StackPanel x:Name="FavoritesSection" Visibility="Collapsed">
+                        <TextBlock Text="My List" Style="{StaticResource SectionHeader}" />
+                        <ItemsControl x:Name="FavoritesList" ItemTemplate="{StaticResource CardTemplate}"
+                                      ItemsPanel="{StaticResource WrapPanelTemplate}"
+                                      ItemContainerStyle="{StaticResource CardContainer}" Margin="0,0,0,24" />
                     </StackPanel>
 
                     <TextBlock x:Name="LibraryHeader" Text="My Library" Style="{StaticResource SectionHeader}" />

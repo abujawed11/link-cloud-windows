@@ -7,25 +7,29 @@ namespace LinkCloudPlayer.Services;
 /// The single in-memory source of truth for the library: the user's files as
 /// <see cref="FileCard"/>s, with their media info and watch progress applied.
 /// Views bind to <see cref="Cards"/> and listen to <see cref="Changed"/>, so
-/// the hero, Continue Watching and the grid all refresh together.
+/// the hero, Continue Watching, My List and the grid all refresh together.
+/// Watch state (resume points, watched, favourite) comes from the server via
+/// <see cref="ProgressSync"/>.
 ///
 /// Must be used from the UI thread (MediaInfoService already raises
 /// InfoReady there).
-/// Later phases add server-side state, lists and trash here.
+/// Later phases add lists here.
 /// </summary>
 public sealed class LibraryStore : IDisposable
 {
     private readonly ApiClient _api;
     private readonly MediaInfoService _mediaInfo;
-    private readonly WatchProgressStore _progress;
+    private readonly ProgressSync _sync;
     private readonly Dictionary<int, FileCard> _byId = [];
+    private bool _importTried;
 
-    public LibraryStore(ApiClient api, MediaInfoService mediaInfo, WatchProgressStore progress)
+    public LibraryStore(ApiClient api, MediaInfoService mediaInfo, ProgressSync sync)
     {
         _api = api;
         _mediaInfo = mediaInfo;
-        _progress = progress;
+        _sync = sync;
         _mediaInfo.InfoReady += OnInfoReady;
+        _sync.StateChanged += OnStateChanged;
     }
 
     /// <summary>All files, newest first.</summary>
@@ -45,10 +49,19 @@ public sealed class LibraryStore : IDisposable
     public IEnumerable<FileCard> ContinueWatching =>
         Cards.Where(c => c.HasProgress).OrderByDescending(c => c.Progress!.UpdatedAt);
 
+    /// <summary>"My List": favourites, newest first.</summary>
+    public IEnumerable<FileCard> Favorites => Cards.Where(c => c.IsFavorite);
+
     /// <summary>Reloads the file list from the server. Throws on failure, leaving the old list in place.</summary>
     public async Task RefreshAsync()
     {
-        var files = await _api.GetFilesAsync();
+        var files = await _api.GetFilesAsync(includeState: true);
+        if (!_importTried && ProgressSync.HasLegacyProgress)
+        {
+            _importTried = true;
+            if (await ImportLegacyProgressAsync(files)) files = await _api.GetFilesAsync(includeState: true);
+        }
+        _sync.Load(files, replaceAll: true);
 
         Cards.Clear();
         _byId.Clear();
@@ -62,10 +75,28 @@ public sealed class LibraryStore : IDisposable
         Changed?.Invoke();
     }
 
-    /// <summary>Re-reads every card's resume point (e.g. after coming back from the player).</summary>
+    /// <summary>
+    /// The old local progress.json, uploaded once (feature-roadmap.md,
+    /// section 4). True if anything was imported. A failure is only logged:
+    /// the file stays, and the next start tries again.
+    /// </summary>
+    private async Task<bool> ImportLegacyProgressAsync(List<FileItem> files)
+    {
+        try
+        {
+            return await _sync.ImportLegacyAsync(files.Select(f => f.Id).ToHashSet()) > 0;
+        }
+        catch (Exception ex)
+        {
+            App.LogToFile("LibraryStore: importing local resume points", ex);
+            return false;
+        }
+    }
+
+    /// <summary>Re-reads every card's watch state (e.g. after coming back from the player).</summary>
     public void ReloadProgress()
     {
-        foreach (var card in Cards) card.Progress = _progress.Get(card.File.Id);
+        foreach (var card in Cards) card.ApplyState(_sync.Get(card.File.Id));
         Changed?.Invoke();
     }
 
@@ -73,17 +104,41 @@ public sealed class LibraryStore : IDisposable
     public WatchProgress? RemoveProgress(FileCard card)
     {
         var removed = card.Progress;
-        _progress.Remove(card.File.Id);
-        card.Progress = null;
-        Changed?.Invoke();
+        _sync.ClearProgress(card.File.Id);
+        ApplyAndNotify([card]);
         return removed;
     }
 
     public void RestoreProgress(FileCard card, WatchProgress progress)
     {
-        _progress.Restore(card.File.Id, progress);
-        card.Progress = progress;
+        _sync.RestoreProgress(card.File.Id, progress);
+        ApplyAndNotify([card]);
+    }
+
+    /// <summary>Mark as watched / unwatched (clears the resume point either way).</summary>
+    public void SetWatched(IReadOnlyCollection<FileCard> cards, bool watched)
+    {
+        foreach (var card in cards) _sync.SetWatched(card.File.Id, watched);
+        ApplyAndNotify(cards);
+    }
+
+    /// <summary>Adds to or removes from My List.</summary>
+    public void SetFavorite(IReadOnlyCollection<FileCard> cards, bool favorite)
+    {
+        foreach (var card in cards) _sync.SetFavorite(card.File.Id, favorite);
+        ApplyAndNotify(cards);
+    }
+
+    private void ApplyAndNotify(IEnumerable<FileCard> cards)
+    {
+        foreach (var card in cards) card.ApplyState(_sync.Get(card.File.Id));
         Changed?.Invoke();
+    }
+
+    // Another PC's newer state arrived in a server response.
+    private void OnStateChanged(int fileId)
+    {
+        if (_byId.TryGetValue(fileId, out var card)) ApplyAndNotify([card]);
     }
 
     public ApiClient Api => _api;
@@ -169,6 +224,7 @@ public sealed class LibraryStore : IDisposable
             existing.UpdateFile(file);
             return existing;
         }
+        _sync.Load([file], replaceAll: false);
         var card = CreateCard(file);
         var index = 0;
         while (index < Cards.Count && Cards[index].File.CreatedAt >= file.CreatedAt) index++;
@@ -179,7 +235,8 @@ public sealed class LibraryStore : IDisposable
 
     private FileCard CreateCard(FileItem file)
     {
-        var card = new FileCard(file) { Progress = _progress.Get(file.Id) };
+        var card = new FileCard(file);
+        card.ApplyState(_sync.Get(file.Id));
         var info = _mediaInfo.GetCached(file);
         if (info is not null) ApplyInfo(card, info);
         if (card.IsPlayable && MediaInfoService.NeedsGeneration(info)) _mediaInfo.Enqueue(file);
@@ -199,5 +256,9 @@ public sealed class LibraryStore : IDisposable
         CardUpdated?.Invoke(card);
     }
 
-    public void Dispose() => _mediaInfo.InfoReady -= OnInfoReady;
+    public void Dispose()
+    {
+        _mediaInfo.InfoReady -= OnInfoReady;
+        _sync.StateChanged -= OnStateChanged;
+    }
 }

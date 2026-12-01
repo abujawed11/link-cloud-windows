@@ -60,8 +60,8 @@ public partial class LibraryView
         var settings = AppSettings.Current;
         var menu = new MenuBuilder();
 
-        // Order follows feature-roadmap.md, Phase 1. Playlist, collection,
-        // favourite and watched items join here as their phases ship.
+        // Order follows feature-roadmap.md, Phase 1. Playlist and collection
+        // items join here with Phase 4.
         if (card.IsPlayable)
         {
             if (card.HasProgress)
@@ -74,6 +74,18 @@ public partial class LibraryView
             {
                 menu.Item(Glyphs.Play, "Play", () => Play(card, 0), "Enter");
             }
+        }
+        menu.Separator();
+        if (card.IsFavorite)
+            menu.Item(Glyphs.FavoriteFilled, "Remove from My List", () => SetFavorite([card], false));
+        else
+            menu.Item(Glyphs.Favorite, "Add to My List", () => SetFavorite([card], true));
+        if (card.IsPlayable)
+        {
+            if (card.IsWatched)
+                menu.Item(Glyphs.Watched, "Mark as unwatched", () => SetWatched([card], false));
+            else
+                menu.Item(Glyphs.Watched, "Mark as watched", () => SetWatched([card], true));
         }
         menu.Separator();
         menu.Submenu(Glyphs.Link, "Copy share link", sub => sub
@@ -104,7 +116,15 @@ public partial class LibraryView
     private ContextMenu BuildSelectionMenu(List<FileCard> selected)
     {
         var n = selected.Count;
+        var allFavorite = selected.All(c => c.IsFavorite);
+        var allWatched = selected.All(c => c.IsWatched);
         return new MenuBuilder()
+            .Item(allFavorite ? Glyphs.FavoriteFilled : Glyphs.Favorite,
+                allFavorite ? $"Remove {n} from My List" : $"Add {n} to My List",
+                () => SetFavorite(selected, !allFavorite))
+            .Item(Glyphs.Watched, allWatched ? $"Mark {n} as unwatched" : $"Mark {n} as watched",
+                () => SetWatched(selected, !allWatched))
+            .Separator()
             .Item(Glyphs.Download, $"Download {n} files", () => _ = DownloadAsync(selected))
             .Separator()
             .Item(Glyphs.Check, "Select all", SelectAll, "Ctrl+A")
@@ -120,6 +140,35 @@ public partial class LibraryView
         if (removed is null) return;
         _toasts.Show($"Removed \"{card.DisplayTitle}\" from Continue Watching", Glyphs.Check, "Undo",
             () => _store.RestoreProgress(card, removed));
+    }
+
+    // ───────────────────────── Watched / My List (Phase 2) ─────────────────────────
+    // Applied locally at once; ProgressSync sends them to the server (and
+    // keeps them queued while it is unreachable).
+
+    private void SetWatched(IReadOnlyList<FileCard> cards, bool watched)
+    {
+        // Marking either way clears the resume point, so remember it for Undo.
+        var before = cards.Select(c => (Card: c, c.IsWatched, c.Progress)).ToList();
+        _store.SetWatched(cards, watched);
+        var what = cards.Count == 1 ? $"\"{cards[0].DisplayTitle}\"" : $"{cards.Count} files";
+        _toasts.Show(watched ? $"Marked {what} as watched" : $"Marked {what} as unwatched", Glyphs.Watched, "Undo", () =>
+        {
+            foreach (var group in before.GroupBy(b => b.IsWatched))
+                _store.SetWatched(group.Select(b => b.Card).ToList(), group.Key);
+            foreach (var b in before.Where(b => b.Progress is not null))
+                _store.RestoreProgress(b.Card, b.Progress!);
+        });
+    }
+
+    private void SetFavorite(IReadOnlyList<FileCard> cards, bool favorite)
+    {
+        var changed = cards.Where(c => c.IsFavorite != favorite).ToList();
+        if (changed.Count == 0) return;
+        _store.SetFavorite(changed, favorite);
+        var what = changed.Count == 1 ? $"\"{changed[0].DisplayTitle}\"" : $"{changed.Count} files";
+        _toasts.Show(favorite ? $"Added {what} to My List" : $"Removed {what} from My List",
+            favorite ? Glyphs.FavoriteFilled : Glyphs.Favorite, "Undo", () => _store.SetFavorite(changed, !favorite));
     }
 
     // ───────────────────────── Share links ─────────────────────────
