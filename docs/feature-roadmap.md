@@ -1,6 +1,6 @@
 # Link Cloud Player — Feature Roadmap
 
-Status: **planned, decisions agreed (section 6)** · Created 2026-11-30
+Status: **Phase 0 and Phase 1 done; Phase 2 next** · Decisions agreed (section 6) · Created 2026-11-30 · Updated 2026-12-01
 
 This document is the plan for the next round of features in the Windows player
 (`LinkCloudPlayer`) and the backend changes in `link-cloud` that they need.
@@ -13,39 +13,43 @@ later, in the web app.
 
 ---
 
-## 1. Where we are today
+## 1. Where we are today (after Phase 1)
 
 ### Windows app
 | Area | Current state |
 |---|---|
-| Library | `GET /api/files`, poster grid ("My Library") + compact "Continue Watching" tiles + hero banner. Search box. |
+| Library | `GET /api/files` held in `LibraryStore`, poster grid ("My Library") + compact "Continue Watching" tiles + hero banner. Search box. |
 | Player | LibVLC, audio/subtitle tracks, seek previews, stream cache proxy (`StreamCacheProxy.cs`). |
-| Resume points | **Local only** — `%LocalAppData%\LinkCloudPlayer\progress.json` via `WatchProgressStore.cs`, keyed by file id only (not by user or server). |
-| Card actions | Right-click: "Play from beginning", "Remove from Continue Watching". |
-| Icons | Hand-written `Path` geometries in `LibraryView.xaml`. |
+| Resume points | **Still local only** — `%LocalAppData%\LinkCloudPlayer\progress.json` via `WatchProgressStore.cs`, keyed by file id only (not by user or server). Phase 2 fixes this. |
+| Card actions | Full Phase 1 menu (right-click or hover "⋯"): play, share links, download, details, rename, delete. Multi-select with a bottom action bar. |
+| Side panels | Details, Downloads and Trash (`Views/Panels/`), opened from the card menu and header buttons. |
+| Icons | Segoe Fluent Icons via `Glyphs.cs` for new UI; older `Path` geometries remain in `LibraryView.xaml`. |
 
 ### Backend (`link-cloud/backend`, Express + MySQL)
 | Endpoint | Used by app? | Notes |
 |---|---|---|
 | `POST /api/auth/login`, `GET /api/auth/me` | yes | Cookie JWT, 7-day expiry. |
-| `GET /api/files` | yes | Per-user list. |
+| `GET /api/files` | yes | Per-user list, excludes trashed files, includes `display_name`. |
 | `GET /api/files/:id/stream` | yes | Accepts cookie **or** `?token=`. |
-| `GET /api/files/:id/download` | no | Cookie only — the app's `HttpClient` has the cookie, so this works as-is. |
-| `DELETE /api/files/:id` | no | **Hard delete** — removes the file from disk and the DB row immediately. |
+| `GET /api/files/:id/download` | yes | Cookie auth, Range support; file name is the display name if set. |
+| `PATCH /api/files/:id`, `DELETE /api/files/:id`, Trash, bulk | yes | DELETE now moves to the Trash; `?permanent=1` deletes for good. |
+| `POST /api/files/:id/share`, `/api/shares`, public `/api/s/:token` | yes | Scoped, expiring, revocable share links. |
 | `/api/jobs/*` | no | Download-from-URL jobs, SSE progress events, `GET /api/jobs/usage`. |
 | `/api/uploads/*` | no | Resumable chunked uploads. |
 
 Schema changes go in `backend/src/db/migrations/NNN_name.sql` (applied by
 `npm run db:migrate`) **and** are mirrored into `backend/src/db/schema.sql`
-for fresh installs. The latest migration is `003_uploads.sql`.
+for fresh installs. The latest migration is `004_library_features.sql`
+(it already creates every table in 3.1, including those for Phases 2 and 4).
 
 ### Known gaps / problems
-1. Resume points don't sync, and can mix between accounts/servers on one PC.
-2. The only "link" the app can build today embeds the user's **full 7-day JWT**
-   (`BuildStreamUrl`) — sharing it would hand out full account access. It must
-   never be used for "Copy link".
-3. Delete is permanent and instant — no undo.
-4. No way to organise videos beyond search.
+1. Resume points don't sync, and can mix between accounts/servers on one PC. *(Phase 2)*
+2. ~~The only "link" the app could build embedded the user's full 7-day JWT.~~
+   **Fixed in Phase 1** — "Copy share link" uses scoped share-link tokens.
+   `BuildStreamUrl` still embeds the JWT and must stay internal to the player
+   (LibVLC); it must never be copied or shared.
+3. ~~Delete is permanent and instant — no undo.~~ **Fixed in Phase 1** — Trash with Undo and a 30-day sweep.
+4. No way to organise videos beyond search. *(Phases 3–4)*
 
 ---
 
@@ -213,7 +217,7 @@ more than **30 days** ago.
 **Share links**
 | Method & path | Body | Result |
 |---|---|---|
-| `POST /api/files/:id/share` | `{ expires_in: '24h'\|'7d'\|'30d'\|<custom seconds>, allow_download }`. Defaults: `7d`, `allow_download: true`. | `{ id, url, download_url, expires_at }`. The raw token is returned only here. |
+| `POST /api/files/:id/share` | `{ expires_in: '24h'\|'7d'\|'30d'\|<seconds>, allow_download }`. Seconds must be 60 s to 365 days (the app's *Custom…* box allows 1 hour to 365 days). Defaults: `7d`, `allow_download: true`. | `{ id, url, download_url, expires_at }`. The raw token is returned only here. |
 | `GET /api/shares` | `?file_id=` | Active links (no tokens). |
 | `DELETE /api/shares/:id` | — | Revoke. |
 | `GET /api/s/:token` | **public** | Streams inline with Range support (reuses `fileController.stream` logic). 404 if expired, revoked or trashed. |
@@ -233,9 +237,8 @@ limiter (`middleware/rateLimit.js`), and every hit increments `hits`.
 - `GET /api/jobs/usage` — storage bar.
 
 ### 3.3 Web app follow-ups (after the Windows app is done — decision 6)
-`GET /api/files/:id/download` should also switch to the display name in
-Phase 1, since that's a one-line backend change and keeps the web app's
-downloads consistent.
+Done in Phase 1: `GET /api/files/:id/download` uses the display name, and
+the web app's Delete moves files to the Trash.
 `frontend/src/components/FileList.jsx`, `VideoPlayer.jsx` and `MediaPlayer.jsx`
 can adopt the same endpoints, so resume points, playlists and the trash behave
 the same in the browser.
@@ -244,19 +247,23 @@ the same in the browser.
 
 ## 4. App-side architecture
 
-New pieces in `LinkCloudPlayer`:
+Pieces in `LinkCloudPlayer` (✅ = built, ⏳ = later phase):
 
-| Piece | Responsibility |
-|---|---|
-| `Services/ApiClient.cs` (extended) | Typed methods for every endpoint above. |
-| `Services/LibraryStore.cs` | Single in-memory source of truth: files + state + lists. Raises change events so the hero, Continue Watching, grid, sidebar counts and open panels all refresh together. Replaces the ad-hoc rebuilding in `LibraryView.xaml.cs`. |
-| `Services/ProgressSync.cs` | Replaces `WatchProgressStore`. While playing it sends `PUT …/state` every ~15s and on pause/seek/stop/close. Writes that fail go into an **offline queue** (`%LocalAppData%\LinkCloudPlayer\<server-host>\<user-id>\pending-state.json`) that is flushed on reconnect. |
-| `Services/DownloadManager.cs` | Queue of downloads to disk: progress, speed, ETA, cancel, resume after interruption (HTTP Range), "Open folder". Remembers the last folder used. |
-| `Services/LocalCache.cs` | Per-server, per-user cache folder for the last library snapshot (fast start, offline view) and the migration marker. |
-| `Views/Controls/` | `IconButton`, `CardMenu`, `ToastHost`, `DialogHost`, `SidePanel`, `Sidebar`. |
-| `Views/DetailsPanel.xaml` | File details + technical info (via `MediaInfoService`) + lists it belongs to + share links. |
-| `Views/ListView.xaml` | One playlist or collection. |
-| `Views/TrashView.xaml`, `Views/DownloadsView.xaml` | Their sidebar pages. |
+| Piece | Status | Responsibility |
+|---|---|---|
+| `Services/ApiClient.cs` (extended) | ✅ Phase 1 endpoints · ⏳ state/lists | Typed methods for every endpoint above. |
+| `Services/LibraryStore.cs` | ✅ files · ⏳ state + lists | Single in-memory source of truth: files + state + lists. Raises change events so the hero, Continue Watching, grid, sidebar counts and open panels all refresh together. Also does rename/trash/restore/delete. |
+| `Services/ProgressSync.cs` | ⏳ Phase 2 | Replaces `WatchProgressStore`. While playing it sends `PUT …/state` every ~15s and on pause/seek/stop/close. Writes that fail go into an **offline queue** (`%LocalAppData%\LinkCloudPlayer\<server-host>\<user-id>\pending-state.json`) that is flushed on reconnect. |
+| `Services/DownloadManager.cs` | ✅ | Queue of downloads to disk: progress, speed, cancel, retry, resume after interruption (HTTP Range, `<name>.<file id>.lcpart`), "Show in folder". |
+| `Services/AppSettings.cs` | ✅ | `settings.json`: last download folder, share-link "Allow download" default. |
+| `Services/ClipboardHelper.cs` | ✅ | Clipboard writes that retry when another app holds the clipboard. |
+| `Services/LocalCache.cs` | ⏳ Phase 2 | Per-server, per-user cache folder for the last library snapshot (fast start, offline view) and the migration marker. |
+| `Themes/Controls.xaml` | ✅ | Icon font, `IconButton` style, dark menu styles, panel buttons. |
+| `Views/Controls/` | ✅ `Glyphs`, `MenuBuilder`, `ToastHost`, `DialogHost`, `SidePanel` · ⏳ `Sidebar` (Phase 3) | Shared UI building blocks. |
+| `Views/Panels/DetailsPanel.xaml` | ✅ details + share links · ⏳ lists it belongs to | File details + technical info (via `MediaInfoService`) + share links with Revoke. |
+| `Views/Panels/TrashPanel.xaml`, `Views/Panels/DownloadsPanel.xaml` | ✅ | Side panels for now; become sidebar pages in Phase 3. |
+| `Views/LibraryView.Actions.cs` | ✅ | Card menu, share links, download, delete/trash, rename, details, multi-select, shortcuts. |
+| `Views/ListView.xaml` | ⏳ Phase 4 | One playlist or collection. |
 
 ### Migrating the local resume points
 On the first login after the update:
@@ -280,7 +287,7 @@ Each phase ships on its own and leaves the app fully working.
 - [x] Hover **"⋯" button** on poster cards and Continue Watching tiles.
 - [x] `LibraryStore` holds the files; views bind to it. (`Services/LibraryStore.cs`)
 
-Debug builds have a *Developer* submenu on the card menu with test toasts and dialogs.
+(The temporary Debug-only *Developer* submenu with test toasts and dialogs was removed once Phase 1 used them for real.)
 Known limit: while a video plays, its native video surface draws over the toast and dialog hosts.
 
 **Done when:** right-click and "⋯" open the same styled menu on both card types, and a test toast and dialog render correctly.
@@ -291,7 +298,7 @@ Backend: trash columns, trash/restore endpoints, share links, `display_name` + `
 - [x] **Card menu**, in this order:
   Play · Play from beginning · ─ · Add to playlist › · Add to collection › · Favourite · Mark as watched · ─ · Copy share link › · Download to PC · ─ · Details · Rename · ─ · Delete
   (the playlist, collection, favourite and watched items appear once their phases ship)
-  A right-click or "⋯" on a card that is part of a multi-selection opens a short menu for the selection instead.
+  A right-click or "⋯" on a card that is part of a multi-selection opens a short menu for the selection instead (Download N files · Select all · Clear selection · Delete N files). It has no "Delete permanently" item; use Shift+Delete for that.
 - [x] **Download to PC** — save dialog (remembers the last folder) → `DownloadManager`. A progress toast and Downloads panel with cancel and retry. "Show in folder" when done. Resumes after a network drop (data goes to `<name>.<file id>.lcpart` first).
 - [x] **Copy share link** — clicking it copies a **7-day** link straight away. The submenu offers *24 hours · 7 days · 30 days · Custom…* and an *Allow download* toggle (on by default, remembered in `settings.json`). Copies the URL and shows a "Link copied" toast. The Details panel lists active links with **Revoke**.
 - [x] **Copy download link** — in the same submenu; copies the `/api/s/:token/download` URL (always allows downloading).
