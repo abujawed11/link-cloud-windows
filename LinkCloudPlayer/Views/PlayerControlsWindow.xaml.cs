@@ -47,6 +47,17 @@ public partial class PlayerControlsWindow : Window
     private StreamCacheProxy? _proxy;
     private List<(double Start, double End)> _cachedRanges = [];
     private readonly List<Border> _rangeBars = [];
+
+    // Cached ranges are in bytes, the seek bar is in time, and videos don't
+    // have an even bitrate: dividing by the file size draws the ranges
+    // minutes away from the playhead. So the bar maps bytes to time through
+    // known (byte, time) pairs, both as 0-1 fractions, sorted by byte. After
+    // each seek, VLC's new request starts at the byte where the seek target
+    // is, so (that byte, seek time) is an exact pair (see TryAddTimeAnchor).
+    // In between, bytes are spread evenly over time.
+    private readonly List<(double Byte, double Time)> _timeAnchors = [];
+    private long? _anchorSeekMs;   // seek waiting for its request to show up
+    private int _anchorRequestId;  // proxy request id when that seek was made
     private long _lastDownloaded;
     private DateTime _lastSpeedSample = DateTime.UtcNow;
     private double _speedBps;
@@ -120,6 +131,7 @@ public partial class PlayerControlsWindow : Window
         _readBytes = readBytes;
         _bufferBaseMs = startMs;
         _proxy = proxy;
+        if (startMs > 0) ExpectTimeAnchor(startMs); // resuming: the first real read is at startMs
 
         _bufferTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
         _bufferTimer.Tick += (_, _) => UpdateBuffered();
@@ -211,6 +223,7 @@ public partial class PlayerControlsWindow : Window
         _reapplyTracks = true;
         _stallHold = false;
         _resyncAtMs = null;
+        ExpectTimeAnchor(ms);
     }
 
     /// <summary>PlayerView fell back from the stream cache to direct streaming.</summary>
@@ -218,6 +231,8 @@ public partial class PlayerControlsWindow : Window
     {
         _proxy = proxy;
         _cachedRanges = [];
+        _timeAnchors.Clear();
+        _anchorSeekMs = null;
         _netIndicatorShown = false;
         RenderSeekBar(_displayFraction);
     }
@@ -364,6 +379,7 @@ public partial class PlayerControlsWindow : Window
         _bufferBaseMs = ms;
         _bufferBaseBytes = _readBytes() ?? 0;
         _bufferedFraction = 0;
+        ExpectTimeAnchor(ms);
         _mediaPlayer.Time = ms;
         UpdateProgress(ms, length);
     }
@@ -514,8 +530,60 @@ public partial class PlayerControlsWindow : Window
         Canvas.SetLeft(SeekThumb, fraction * width - SeekThumb.Width / 2);
     }
 
-    // One bar per downloaded range (byte position mapped to time assuming
-    // an even bitrate - the ranges themselves are exact).
+    // ───── Byte → time mapping for the cached ranges ─────
+
+    /// <summary>A seek to <paramref name="ms"/> is starting; its request will give a time anchor.</summary>
+    private void ExpectTimeAnchor(long ms)
+    {
+        if (_proxy is null) return;
+        _anchorSeekMs = ms;
+        _anchorRequestId = _proxy.NewestRequest.Id;
+    }
+
+    // Once VLC is playing from the seek target, the newest request is the
+    // one it opened for that spot, so its first byte is where the target is.
+    // (Before that, VLC may still be reading the file's header or index.)
+    // A seek inside what VLC already holds makes no new request, and gives
+    // no anchor.
+    private void TryAddTimeAnchor()
+    {
+        if (_anchorSeekMs is not long seekMs || _proxy is null) return;
+        var lengthMs = _mediaPlayer.Length;
+        if (lengthMs <= 0 || _proxy.Length <= 0) return;
+        var (id, startByte) = _proxy.NewestRequest;
+        if (id == _anchorRequestId) return;
+        var time = _mediaPlayer.Time;
+        if (time < seekMs + 200) return; // not playing from there yet
+        _anchorSeekMs = null;
+        if (time > seekMs + 20_000) return; // too long ago to be sure which request it was
+
+        var b = (double)startByte / _proxy.Length;
+        var t = (double)seekMs / lengthMs;
+        // Sanity check: bitrate varies, but not by this much over a whole file.
+        if (t <= 0 || t >= 1 || b <= 0 || Math.Abs(b - t) > 0.15) return;
+        // Drop old anchors this one contradicts (and near-duplicates), keeping the map increasing.
+        _timeAnchors.RemoveAll(a => Math.Abs(a.Time - t) < 0.001 || (a.Time < t) != (a.Byte < b));
+        _timeAnchors.Add((b, t));
+        _timeAnchors.Sort((x, y) => x.Byte.CompareTo(y.Byte));
+    }
+
+    /// <summary>A byte position (0-1 of the file) as a position on the seek bar (0-1 of the duration).</summary>
+    private double ByteToTimeFraction(double b)
+    {
+        double prevByte = 0, prevTime = 0;
+        foreach (var (anchorByte, anchorTime) in _timeAnchors)
+        {
+            if (b <= anchorByte) return Lerp(prevByte, prevTime, anchorByte, anchorTime, b);
+            (prevByte, prevTime) = (anchorByte, anchorTime);
+        }
+        return Lerp(prevByte, prevTime, 1, 1, b);
+
+        static double Lerp(double b0, double t0, double b1, double t1, double b) =>
+            b1 <= b0 ? t1 : Math.Clamp(t0 + (b - b0) * (t1 - t0) / (b1 - b0), 0, 1);
+    }
+
+    // One bar per downloaded range. The ranges are exact bytes; where they
+    // are drawn comes from ByteToTimeFraction.
     private void RenderCachedRanges(double width)
     {
         List<(double Start, double End)> ranges = _proxy is null ? [] : _cachedRanges;
@@ -529,7 +597,8 @@ public partial class PlayerControlsWindow : Window
         {
             var bar = _rangeBars[i];
             if (i >= ranges.Count) { bar.Visibility = Visibility.Collapsed; continue; }
-            var (start, end) = ranges[i];
+            var start = ByteToTimeFraction(ranges[i].Start);
+            var end = ByteToTimeFraction(ranges[i].End);
             bar.Visibility = Visibility.Visible;
             Canvas.SetLeft(bar, start * width);
             bar.Width = Math.Max(1, (end - start) * width);
@@ -544,6 +613,7 @@ public partial class PlayerControlsWindow : Window
         if (_proxy is null) { UpdateBufferedEstimate(); return; }
 
         _cachedRanges = _proxy.GetCachedRanges();
+        TryAddTimeAnchor();
         if (!_scrubbing) RenderSeekBar(_displayFraction);
 
         var now = DateTime.UtcNow;

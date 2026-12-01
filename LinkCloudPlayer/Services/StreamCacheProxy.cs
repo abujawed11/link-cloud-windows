@@ -93,6 +93,7 @@ public sealed class StreamCacheProxy : IDisposable
     // Where VLC is reading - the download follows this.
     private long _focusOffset;
     private int _newestRequestId;
+    private long _newestRequestStart;    // first byte VLC asked for in that request
     private DateTime? _stallSince;       // newest reader waiting for data since
     private string? _fatalError;
     private long _bytesDownloaded;
@@ -197,6 +198,17 @@ public sealed class StreamCacheProxy : IDisposable
         _ = Task.Run(FetchLoopAsync);
     }
 
+    /// <summary>
+    /// VLC's most recent HTTP request: a counter that changes with every new
+    /// request, and the first byte it asked for. After a seek, VLC opens a new
+    /// request at the byte where that point in the video starts, which gives
+    /// the seek bar an exact time ↔ byte pair.
+    /// </summary>
+    public (int Id, long Start) NewestRequest
+    {
+        get { lock (_gate) return (_newestRequestId, _newestRequestStart); }
+    }
+
     /// <summary>Cached byte ranges, as fractions (0-1) of the file.</summary>
     public List<(double Start, double End)> GetCachedRanges()
     {
@@ -289,6 +301,7 @@ public sealed class StreamCacheProxy : IDisposable
                 lock (_gate)
                 {
                     id = ++_newestRequestId;
+                    _newestRequestStart = start;
                     _stallSince = null; // a new request supersedes whatever was waiting
                 }
                 await ServeRangeAsync(client, stream, start, end, id, ct);
