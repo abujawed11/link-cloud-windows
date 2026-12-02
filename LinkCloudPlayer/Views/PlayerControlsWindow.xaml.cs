@@ -622,7 +622,8 @@ public partial class PlayerControlsWindow : Window
         List<(double Start, double End)> ranges = _proxy is null ? [] : _cachedRanges;
         while (_rangeBars.Count < ranges.Count)
         {
-            var bar = new Border { Background = SeekBufferedFill.Background, CornerRadius = new CornerRadius(2), Height = 4 };
+            // No fixed Height: the bar stretches to the track's height (4 px, 7 px on hover).
+            var bar = new Border { Background = SeekBufferedFill.Background, CornerRadius = new CornerRadius(2), HorizontalAlignment = HorizontalAlignment.Left };
             _rangeBars.Add(bar);
             SeekBufferedRanges.Children.Add(bar);
         }
@@ -633,7 +634,7 @@ public partial class PlayerControlsWindow : Window
             var start = ByteToTimeFraction(ranges[i].Start);
             var end = ByteToTimeFraction(ranges[i].End);
             bar.Visibility = Visibility.Visible;
-            Canvas.SetLeft(bar, start * width);
+            bar.Margin = new Thickness(start * width, 0, 0, 0);
             bar.Width = Math.Max(1, (end - start) * width);
         }
     }
