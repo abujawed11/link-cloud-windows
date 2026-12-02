@@ -103,6 +103,51 @@ public class ApiClient
         return (await res.Content.ReadFromJsonAsync<BulkEnvelope>())?.Ids ?? [];
     }
 
+    // ───────── Seek-bar previews (docs/seek-preview-thumbnails.md) ─────────
+
+    /// <summary>Generate now / Retry; <paramref name="force"/> regenerates a ready one.</summary>
+    public async Task<FileItem> GenerateStoryboardAsync(int fileId, bool force = false)
+    {
+        var res = await _http.PostAsJsonAsync($"/api/files/{fileId}/storyboard", new { force });
+        await EnsureSuccess(res);
+        return (await res.Content.ReadFromJsonAsync<FileEnvelope>())?.File
+            ?? throw new ApiException("Empty response from server");
+    }
+
+    /// <summary>Queues every video without a storyboard. Returns how many were queued.</summary>
+    public async Task<int> GenerateMissingStoryboardsAsync()
+    {
+        var res = await _http.PostAsync("/api/files/storyboards/generate-missing", null);
+        await EnsureSuccess(res);
+        return (await res.Content.ReadFromJsonAsync<QueuedEnvelope>())?.Queued ?? 0;
+    }
+
+    /// <summary>Files whose storyboard is queued or being made, plus <paramref name="ids"/> whatever their status.</summary>
+    public async Task<List<StoryboardStatusItem>> GetStoryboardStatusAsync(IEnumerable<int> ids, CancellationToken ct = default)
+    {
+        var list = string.Join(",", ids.Take(200));
+        var res = await _http.GetAsync($"/api/files/storyboards/active{(list.Length > 0 ? $"?ids={list}" : "")}", ct);
+        await EnsureSuccess(res);
+        return (await res.Content.ReadFromJsonAsync<StoryboardStatusEnvelope>(ct))?.Files ?? [];
+    }
+
+    /// <summary>The storyboard's index.json, or null when the video has none (yet).</summary>
+    public async Task<StoryboardManifest?> GetStoryboardManifestAsync(int fileId, CancellationToken ct = default)
+    {
+        var res = await _http.GetAsync($"/api/files/{fileId}/storyboard", ct);
+        if (res.StatusCode == HttpStatusCode.NotFound) return null;
+        await EnsureSuccess(res);
+        return await res.Content.ReadFromJsonAsync<StoryboardManifest>(ct);
+    }
+
+    /// <summary>One sprite sheet (JPEG bytes).</summary>
+    public async Task<byte[]> GetStoryboardSheetAsync(int fileId, int sheet, CancellationToken ct = default)
+    {
+        var res = await _http.GetAsync($"/api/files/{fileId}/storyboard/{sheet}.jpg", ct);
+        await EnsureSuccess(res);
+        return await res.Content.ReadAsByteArrayAsync(ct);
+    }
+
     // ───────── Share links ─────────
 
     /// <param name="expiresInSeconds">How long the link works.</param>
@@ -269,6 +314,18 @@ public class ApiClient
     {
         [JsonPropertyName("imported")]
         public int Imported { get; set; }
+    }
+
+    private class QueuedEnvelope
+    {
+        [JsonPropertyName("queued")]
+        public int Queued { get; set; }
+    }
+
+    private class StoryboardStatusEnvelope
+    {
+        [JsonPropertyName("files")]
+        public List<StoryboardStatusItem> Files { get; set; } = [];
     }
 
     private class ErrorEnvelope

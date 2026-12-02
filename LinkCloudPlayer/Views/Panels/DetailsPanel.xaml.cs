@@ -63,6 +63,7 @@ public partial class DetailsPanel : UserControl
         if (info?.AudioCodecs is { Count: > 0 } ac) AddRow("Audio", string.Join(", ", ac));
         if (card.HasLanguages) AddRow("Audio languages", string.Join(", ", card.Languages));
         if (info?.SubtitleLanguages is { } subs) AddRow("Subtitles", subs.Count > 0 ? string.Join(", ", subs) : "None");
+        if (file.IsVideo) AddRow("Seek previews", card.StoryboardLabel);
         if (!string.IsNullOrWhiteSpace(file.SourceUrl)) AddRow("Source", file.SourceUrl, copyable: true);
 
         var probing = card.IsPlayable && (info is null || info.Failed || info.VideoCodec is null && info.AudioCodecs is null);

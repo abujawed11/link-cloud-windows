@@ -19,7 +19,7 @@ later, in the web app.
 | Area | Current state |
 |---|---|
 | Library | `GET /api/files?include=state` held in `LibraryStore`: hero banner, compact "Continue Watching" tiles, "My List" row, poster grid ("My Library") with a watched tick. Search box. |
-| Player | LibVLC, audio/subtitle tracks, seek previews, stream cache proxy (`StreamCacheProxy.cs`). |
+| Player | LibVLC, audio/subtitle tracks, stream cache proxy (`StreamCacheProxy.cs`), seek-bar preview thumbnails from server-made storyboards (`StoryboardPreview.cs`, see `seek-preview-thumbnails.md`). |
 | Watch state | **On the server** (`file_state`) via `ProgressSync.cs`: resume points, watched, favourite. Changes made offline are queued per server and user and sent later. The old local `progress.json` is imported once. |
 | Card actions | Full menu (right-click or hover "⋯"): play, My List, mark as watched, share links, download, details, rename, delete. Multi-select with a bottom action bar. |
 | Side panels | Details, Downloads and Trash (`Views/Panels/`), opened from the card menu and header buttons. |
@@ -35,6 +35,7 @@ later, in the web app.
 | `GET /api/files/:id/download` | yes | Cookie auth, Range support; file name is the display name if set. |
 | `PATCH /api/files/:id`, `DELETE /api/files/:id`, Trash, bulk | yes | DELETE now moves to the Trash; `?permanent=1` deletes for good. |
 | `POST /api/files/:id/share`, `/api/shares`, public `/api/s/:token` | yes | Scoped, expiring, revocable share links. |
+| `/api/files/:id/storyboard[/:n.jpg]`, `POST /api/files/:id/storyboard`, `/api/files/storyboards/{active,generate-missing}` | yes | Seek-bar previews: status, generate/retry/regenerate, manifest and sprite sheets. `GET /api/files` also returns `storyboard_status/progress/error`. See `seek-preview-thumbnails.md`. |
 | `/api/jobs/*` | no | Download-from-URL jobs, SSE progress events, `GET /api/jobs/usage`. |
 | `/api/uploads/*` | no | Resumable chunked uploads. |
 

@@ -103,6 +103,7 @@ public partial class LibraryView
                 .Item(Glyphs.Download, "Copy download link (7 days)", () => _ = CopyShareLinkAsync(card, Days7, downloadLink: true)),
             onHeaderClick: () => _ = CopyShareLinkAsync(card, Days7, downloadLink: false));
         menu.Item(Glyphs.Download, "Download to PC", () => _ = DownloadAsync([card]));
+        if (card.File.IsVideo) AddStoryboardItem(menu, card);
         menu.Separator();
         menu.Item(Glyphs.Info, "Details", () => ShowDetails(card));
         menu.Item(Glyphs.Rename, "Rename", () => _ = RenameAsync(card));
@@ -579,6 +580,77 @@ public partial class LibraryView
             default:
                 return false;
         }
+    }
+
+    // ───────────────────────── Seek-bar previews ─────────────────────────
+    // docs/seek-preview-thumbnails.md. The server makes them; StoryboardService
+    // follows the progress and updates the cards.
+
+    private void AddStoryboardItem(MenuBuilder menu, FileCard card)
+    {
+        switch (card.File.StoryboardStatus)
+        {
+            case "processing":
+                menu.Item(Glyphs.Storyboard, $"Generating previews… {card.File.StoryboardProgress}%", () => { }, enabled: false);
+                break;
+            case "queued":
+                menu.Item(Glyphs.Storyboard, "Previews queued", () => { }, enabled: false);
+                break;
+            case "ready":
+                menu.Item(Glyphs.Storyboard, "Regenerate previews", () => _ = GenerateStoryboardAsync(card, force: true));
+                break;
+            case "failed":
+                menu.Item(Glyphs.Storyboard, "Retry previews", () => _ = GenerateStoryboardAsync(card, force: false));
+                break;
+            default:
+                menu.Item(Glyphs.Storyboard, "Generate previews", () => _ = GenerateStoryboardAsync(card, force: false));
+                break;
+        }
+    }
+
+    private async Task GenerateStoryboardAsync(FileCard card, bool force)
+    {
+        try
+        {
+            await _storyboards.GenerateAsync(card, force);
+            _toasts.Show($"Making seek-bar previews for \"{card.DisplayTitle}\"", Glyphs.Storyboard);
+        }
+        catch (Exception ex)
+        {
+            ShowFailure("start making previews", ex);
+        }
+    }
+
+    private async Task GenerateMissingStoryboardsAsync()
+    {
+        try
+        {
+            var queued = await _storyboards.GenerateMissingAsync();
+            _toasts.Show(queued switch
+            {
+                0 => "Every video already has seek-bar previews",
+                1 => "Making seek-bar previews for 1 video",
+                _ => $"Making seek-bar previews for {queued} videos, one at a time",
+            }, Glyphs.Storyboard);
+        }
+        catch (Exception ex)
+        {
+            ShowFailure("start making previews", ex);
+        }
+        UpdateStoryboardButton();
+    }
+
+    private async void OnGenerateMissingClick(object sender, RoutedEventArgs e) => await GenerateMissingStoryboardsAsync();
+
+    // The header button only shows while some video has no previews.
+    private void UpdateStoryboardButton()
+    {
+        var missing = _storyboards.MissingCount;
+        GenerateMissingButton.Visibility = missing > 0 ? Visibility.Visible : Visibility.Collapsed;
+        GenerateMissingButton.ToolTip = missing == 1
+            ? "Generate seek-bar previews for 1 video"
+            : $"Generate seek-bar previews for {missing} videos";
+        GenerateMissingBadgeText.Text = missing > 99 ? "99+" : missing.ToString();
     }
 
     private void ShowFailure(string what, Exception ex)

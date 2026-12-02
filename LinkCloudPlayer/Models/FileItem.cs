@@ -38,6 +38,24 @@ public class FileItem
     [JsonPropertyName("state")]
     public FileState? State { get; set; }
 
+    /// <summary>
+    /// Seek-bar preview thumbnails: "none" | "queued" | "processing" | "ready" | "failed"
+    /// (docs/seek-preview-thumbnails.md). Older servers don't send it: treated as "none".
+    /// </summary>
+    [JsonPropertyName("storyboard_status")]
+    public string StoryboardStatus { get; set; } = "none";
+
+    /// <summary>0–100 while <see cref="StoryboardStatus"/> is "processing".</summary>
+    [JsonPropertyName("storyboard_progress")]
+    public int StoryboardProgress { get; set; }
+
+    /// <summary>Why generation failed (status "failed").</summary>
+    [JsonPropertyName("storyboard_error")]
+    public string? StoryboardError { get; set; }
+
+    public bool StoryboardReady => StoryboardStatus == "ready";
+    public bool StoryboardBusy => StoryboardStatus is "queued" or "processing";
+
     public bool HasDisplayName =>!string.IsNullOrWhiteSpace(DisplayName);
 
     /// <summary>

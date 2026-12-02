@@ -178,6 +178,16 @@
                                 </Style>
                             </Border.Style>
                         </Border>
+                        <!-- Seek-bar previews being made on the server ("Previews 42%") -->
+                        <Border Background="#CC000000" CornerRadius="3" Padding="6,2"
+                                HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="8,0,0,12"
+                                Visibility="{Binding HasStoryboardBadge, Converter={StaticResource BoolToVis}}">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="&#xE8B9;" FontFamily="{StaticResource IconFont}" FontSize="11"
+                                           Foreground="#B3B3B3" VerticalAlignment="Center" Margin="0,0,5,0" />
+                                <TextBlock Text="{Binding StoryboardBadge}" FontSize="12" FontWeight="SemiBold" />
+                            </StackPanel>
+                        </Border>
                         <!-- Watch progress -->
                         <Grid VerticalAlignment="Bottom" Height="4" Margin="8,0,8,5"
                               Visibility="{Binding HasProgress, Converter={StaticResource BoolToVis}}">
@@ -495,6 +505,19 @@
                                     Margin="0,-7,-9,0" Visibility="Collapsed">
                                 <TextBlock x:Name="DownloadsBadgeText" FontSize="9.5" FontWeight="Bold" Foreground="White"
                                            HorizontalAlignment="Center" VerticalAlignment="Center" Margin="4,0" />
+                            </Border>
+                        </Grid>
+                    </Button>
+                    <!-- "Generate missing previews": only while some video has none -->
+                    <Button x:Name="GenerateMissingButton" Style="{StaticResource NavIconButton}"
+                            Click="OnGenerateMissingClick" Margin="0,0,4,0" Visibility="Collapsed">
+                        <Grid>
+                            <TextBlock Style="{StaticResource IconGlyph}" Text="&#xE8B9;" FontSize="17" Foreground="White" />
+                            <Border Background="#555555" CornerRadius="7" MinWidth="15" Height="15"
+                                    HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-7,-9,0">
+                                <TextBlock x:Name="GenerateMissingBadgeText" FontSize="9.5" FontWeight="Bold"
+                                           Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                           Margin="4,0" />
                             </Border>
                         </Grid>
                     </Button>

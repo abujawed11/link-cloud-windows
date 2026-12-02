@@ -43,6 +43,7 @@ public partial class PlayerView : UserControl
     private readonly LibVLC _libVlc; // shared (PlayerEngine) - not disposed here
     private readonly Func<string> _originUrl; // builds it with the current login token
     private StreamCacheProxy? _proxy;
+    private readonly StoryboardPreview? _preview; // seek-bar preview frames; owned here
     private readonly MediaPlayer _mediaPlayer;
     private Media _media;
     private readonly DispatcherTimer _progressTimer;
@@ -77,9 +78,10 @@ public partial class PlayerView : UserControl
     /// Built fresh each time, so a reconnect uses the current login token.</param>
     /// <param name="proxy">Local caching proxy, owned (and disposed) by this view from now on.</param>
     public PlayerView(FileItem file, string title, LibVLC libVlc, Func<string> originUrl, StreamCacheProxy? proxy,
-        long startMs, ProgressSync progressSync)
+        long startMs, ProgressSync progressSync, StoryboardPreview? preview = null)
     {
         InitializeComponent();
+        _preview = preview;
         _file = file;
         _startMs = startMs;
         _title = title;
@@ -121,7 +123,7 @@ public partial class PlayerView : UserControl
 
         _controls = new PlayerControlsWindow(
             _mediaPlayer, _title, _file.SizeBytes, ReadBytes,
-            _startMs, _proxy) { Owner = _host };
+            _startMs, _proxy, _preview) { Owner = _host };
         _controls.FullscreenToggleRequested += ToggleFullscreen;
         _controls.ExitFullscreenRequested += () => { if (_isFullscreen) ToggleFullscreen(); };
         _controls.CloseRequested += () => CloseRequested?.Invoke();
@@ -471,6 +473,7 @@ public partial class PlayerView : UserControl
         // Stopped first, so VLC isn't mid-read when the local server goes away.
         _proxy?.Dispose();
         _proxy = null;
+        _preview?.Dispose();
     }
 
     // ───────────────────────── Win32 ─────────────────────────

@@ -20,6 +20,7 @@ public partial class LibraryView : UserControl
     private readonly ToastHost _toasts;
     private readonly DialogHost _dialogs;
     private readonly DownloadManager _downloads;
+    private readonly StoryboardService _storyboards;
     private readonly ICollectionView _libraryView;
     private FileCard? _heroCard;
     private FileCard? _resumeCard;
@@ -30,10 +31,12 @@ public partial class LibraryView : UserControl
     public event Action<FileItem, string, long>? PlayRequested;
     public event Action? LoggedOut;
 
-    public LibraryView(User user, LibraryStore store, ToastHost toasts, DialogHost dialogs, DownloadManager downloads)
+    public LibraryView(User user, LibraryStore store, ToastHost toasts, DialogHost dialogs, DownloadManager downloads,
+        StoryboardService storyboards)
     {
         InitializeComponent();
         _store = store;
+        _storyboards = storyboards;
         _toasts = toasts;
         _dialogs = dialogs;
         _downloads = downloads;
@@ -46,6 +49,7 @@ public partial class LibraryView : UserControl
 
         _store.Changed += RebuildSections;
         _store.CardUpdated += OnCardUpdated;
+        _store.Changed += UpdateStoryboardButton;
         _downloads.ItemChanged += OnDownloadChanged;
         UpdateDownloadsBadge();
 
@@ -80,6 +84,7 @@ public partial class LibraryView : UserControl
     {
         if (ReferenceEquals(card, _heroCard)) ShowHero(card);
         RefreshDetailsIfShowing(card);
+        UpdateStoryboardButton();
     }
 
     /// <summary>Called by MainWindow when the user comes back from the player.</summary>

@@ -211,9 +211,21 @@
                                     <ScaleTransform x:Name="SeekThumbScale" ScaleX="0.8" ScaleY="0.8" />
                                 </Ellipse.RenderTransform>
                             </Ellipse>
+                            <!-- Hover card: preview frame (when the video has a storyboard),
+                                 the time, and "Previews 42%" while one is being made. -->
                             <Border x:Name="SeekTooltip" Background="#E6202020" CornerRadius="4" Padding="8,4"
                                     Canvas.Top="-30" Visibility="Collapsed">
-                                <TextBlock x:Name="SeekTooltipText" FontSize="13" FontWeight="SemiBold" />
+                                <StackPanel>
+                                    <Border x:Name="SeekPreviewFrame" Background="Black" CornerRadius="3"
+                                            Margin="-4,0,-4,4" Visibility="Collapsed">
+                                        <Image x:Name="SeekPreviewImage" Width="160" Height="90" Stretch="Fill"
+                                               RenderOptions.BitmapScalingMode="HighQuality" />
+                                    </Border>
+                                    <TextBlock x:Name="SeekTooltipText" FontSize="13" FontWeight="SemiBold"
+                                               HorizontalAlignment="Center" />
+                                    <TextBlock x:Name="SeekPreviewStatus" FontSize="11" Foreground="#B3FFFFFF"
+                                               HorizontalAlignment="Center" Visibility="Collapsed" />
+                                </StackPanel>
                             </Border>
                         </Canvas>
                     </Grid>

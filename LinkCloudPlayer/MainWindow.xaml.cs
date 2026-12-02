@@ -21,6 +21,7 @@ public partial class MainWindow : Window
     private LibraryStore? _store;
     private DownloadManager? _downloads;
     private ProgressSync? _sync;
+    private StoryboardService? _storyboards;
     private CancellationTokenSource? _openCts;
 
     public MainWindow()
@@ -31,6 +32,7 @@ public partial class MainWindow : Window
         {
             _downloads?.CancelAll();
             _mediaInfo?.Dispose();
+            _storyboards?.Dispose();
             _sync?.Dispose(); // anything not yet sent stays queued on disk for next time
         };
         ShowLogin();
@@ -48,21 +50,25 @@ public partial class MainWindow : Window
         _apiClient = apiClient;
         _mediaInfo?.Dispose();
         _mediaInfo = new MediaInfoService(apiClient.BuildStreamUrl);
+        _storyboards?.Dispose();
         _store?.Dispose();
         _sync?.Dispose();
         _sync = new ProgressSync(apiClient, user.Id, () => TryRenewSessionAsync(apiClient));
         _store = new LibraryStore(apiClient, _mediaInfo, _sync);
+        _storyboards = new StoryboardService(apiClient, _store);
 
         _downloads?.CancelAll();
         _downloads = new DownloadManager(apiClient, () => TryRenewSessionAsync(apiClient));
 
-        _library = new LibraryView(user, _store, Toasts, Dialogs, _downloads);
+        _library = new LibraryView(user, _store, Toasts, Dialogs, _downloads, _storyboards);
         _library.PlayRequested += OpenPlayer;
         _library.LoggedOut += () =>
         {
             CredentialStore.Clear();
             _downloads?.CancelAll();
             _downloads = null;
+            _storyboards?.Dispose();
+            _storyboards = null;
             _store?.Dispose();
             _store = null;
             _sync?.Dispose();
@@ -144,7 +150,8 @@ public partial class MainWindow : Window
         // Hidden (not Collapsed): it is laid out and loaded, so its controls
         // overlay opens and draws its cover, but the native video surface
         // stays hidden until the loading screen is gone.
-        var player = new PlayerView(file, title, libVlc, () => apiClient.BuildStreamUrl(file.Id), proxy, startMs, sync)
+        var preview = new StoryboardPreview(apiClient, _storyboards, file); // owned by the player from here
+        var player = new PlayerView(file, title, libVlc, () => apiClient.BuildStreamUrl(file.Id), proxy, startMs, sync, preview)
         {
             Visibility = Visibility.Hidden,
         };

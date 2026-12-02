@@ -1,6 +1,6 @@
 # Seek-bar preview thumbnails ("storyboards")
 
-**Status:** planned, decisions agreed (2026-12-02), not implemented
+**Status:** implemented 2026-12-02 (backend, Windows app, web frontend); not yet deployed (see §11)
 **Touches:** `link-cloud/backend` (generate, track, serve), `link-cloud/frontend`
 (status, generate buttons, hover preview) and `LinkCloudPlayer` (same)
 **Backend branch:** build on `feature` (it has migrations 004–005). The local
@@ -56,7 +56,8 @@ minutes per film with no network transfer. YouTube works the same way.
 - Tiles packed **10×10 per JPEG sheet** (1600×900 px; 100 frames ≈ 8.3 min of video).
 
 **Size and time for a 3 h film:** 2,160 frames → 22 sheets → **about 3–5 MB**,
-generated in **about 1.5–3 min** (fast mode) or **4–10 min** (exact mode).
+generated in **about 1.5–3 min** (fast mode) or roughly **10–30 min** (exact
+mode, which decodes every frame; used only for files with sparse keyframes).
 
 ### Files on disk
 
@@ -169,33 +170,34 @@ means no new pm2/systemd entry. Steps:
    video. Set `processing`.
 2. Run `ffprobe` for the duration, then pick `intervalSec` (5, or 2 under 5 min)
    and compute `count = ceil(duration / intervalSec)`.
-3. **Measure keyframe spacing** (about 1 s):
+3. **Measure keyframe spacing** from the packet flags, without decoding (about 1 s):
    ```bash
-   ffprobe -v error -select_streams v:0 -skip_frame nokey \
-     -show_entries frame=pts_time -of csv=p=0 -read_intervals "%+300" "<file>"
+   ffprobe -v error -select_streams v:0 -read_intervals "%+300" \
+     -show_entries packet=pts_time,flags -of csv=p=0 "<file>"
    ```
    If the average gap is **≤ intervalSec**, use **fast** mode. Otherwise use
    **exact** mode.
    (Measured on `Bethlehem.Kudumba.Unit…H.265.mkv`: average gap 1.59 s,
    maximum 2.00 s → fast.)
-4. Generate into the temp folder:
-   - **Fast mode** decodes keyframes only, in one ffmpeg run:
+4. Generate into the temp folder with two ffmpeg runs, at low CPU priority:
+   - **Tiles:** one 160×90 JPEG per frame, so `-progress` moves forward every
+     `intervalSec` of video. (Packing sheets in the same run only reported
+     progress once per finished sheet, which meant 4.5% jumps on a 3 h film.)
      ```bash
-     nice -n 19 ffmpeg -hide_banner -loglevel error -progress pipe:1 -nostats \
-       -skip_frame nokey -i "<file>" -an -sn -dn \
-       -vf "fps=1/<intervalSec>,scale=160:90:force_original_aspect_ratio=decrease,pad=160:90:(ow-iw)/2:(oh-ih)/2,tile=10x10" \
-       -fps_mode vfr -q:v 5 "<tmp>/sb_%03d.jpg"
+     ffmpeg -hide_banner -loglevel error -nostats -progress pipe:1 \
+       <decode> -i "<file>" -map 0:v:0 -an -sn -dn \
+       -vf "fps=1/<intervalSec>,scale=160:90:force_original_aspect_ratio=decrease,pad=160:90:(ow-iw)/2:(oh-ih)/2" \
+       -fps_mode passthrough -q:v 2 -start_number 0 "<tmp>/f_%05d.jpg"
      ```
-     ffmpeg numbers the output from 1, so rename `sb_001…` to `sb_000…`, or
-     pass `-start_number 0`.
-   - **Exact mode** grabs one frame per time point, then tiles them:
-     - For each `i`: `ffmpeg -ss <i*intervalSec> -i "<file>" -frames:v 1 -vf scale+pad "<tmp>/f_<i>.jpg"`.
-       A fast input seek decodes only from the nearest keyframe.
-     - Then `ffmpeg -i "<tmp>/f_%05d.jpg" -vf tile=10x10 … sb_%03d.jpg`.
-     - Finally delete the `f_*.jpg` files.
+     `<decode>` is `-skip_frame nokey` in fast mode. In exact mode it's
+     `-skip_loop_filter all`: every frame is decoded, with deblocking skipped
+     (invisible at 160×90). FFmpeg older than 5 gets `-vsync passthrough`
+     instead of `-fps_mode`.
+   - **Sheets:** `ffmpeg -framerate 1 -start_number 0 -i f_%05d.jpg -vf tile=10x10 -q:v 5 -start_number 0 sb_%03d.jpg`.
+     Then the `f_*.jpg` files are deleted. The manifest's `count` is the exact
+     number of tiles written.
 5. **Progress.**
-   - Fast mode: read `out_time_us` from `-progress pipe:1` and divide it by the duration.
-   - Exact mode: progress is `i / count`.
+   - Divide `out_time_us` from `-progress pipe:1` by the duration (both modes).
    - Call `job.updateProgress({ fileId, userId, status, progress })` on every
      whole-percent change. Write `storyboard_progress` to the database every 5%
      only, plus on every status change.
@@ -235,15 +237,18 @@ stays `none` and can be generated later.
 
 ### 4.5 Recovery after a restart
 
-At API startup, next to `recoverOrphanedJobs()` in `index.js`:
+This happens at **worker** startup (`workers/storyboardWorker.js`).
+Storyboards are the worker's job, so an API restart doesn't affect them.
 - For rows that are `queued`/`processing` but have **no BullMQ job, or a
-  failed one**, enqueue them again.
+  finished/failed one**, enqueue them again. Trashed rows go back to `none`.
+- On shutdown, the worker kills FFmpeg and sets the file back to `queued`, so
+  the next start picks it up again.
 - A job BullMQ itself flags as stalled (the worker died mid-run) gets retried
   by BullMQ. The worker always starts from a clean temp folder.
 
 ### 4.6 Live progress (API process)
 
-- A new `services/storyboardBridge.js` listens to `QueueEvents('storyboards')`
+- A new `services/storyboardEvents.js` listens to `QueueEvents('storyboards')`
   `progress`, mirroring `queueBridge.js`. It keeps a small in-memory map
   `fileId → {status, progress}`, which is more current than the database's 5%
   steps, and emits each update on an event bus filtered by `userId`.
@@ -258,7 +263,7 @@ Fixed paths go **before** the `/:id` routes, like `/trash` and `/bulk`.
 
 | Route | Does |
 |---|---|
-| `GET /api/files/storyboards/active` | `[{ id, storyboard_status, storyboard_progress }]` for this user's `queued`/`processing` files, using live values from the bridge map when present. The Windows app polls this. |
+| `GET /api/files/storyboards/active[?ids=1,2]` | `{ files: [{ id, storyboard_status, storyboard_progress, storyboard_error }] }`: this user's `queued`/`processing` files, plus the listed `ids` whatever their status, so a poller learns how they ended. Uses live values from the in-memory map when present. The Windows app polls this. |
 | `POST /api/files/storyboards/generate-missing` | Queues every live (not trashed) video of this user whose status is `none` or `failed`. Returns `{ queued: n }`. |
 | `POST /api/files/:id/storyboard` | Generate now / Retry / Regenerate. Body `{ force?: true }` (force is required to redo a `ready` one). Returns `400` for non-video, `409` if already `queued`/`processing`, otherwise the updated file. |
 | `GET /api/files/:id/storyboard` | `index.json`, or `404` unless the status is `ready`. |
@@ -266,8 +271,8 @@ Fixed paths go **before** the `/:id` routes, like `/trash` and `/bulk`.
 
 - Headers for the manifest and sheets: `Cache-Control: private, max-age=86400`.
   The app's cache key includes `generatedAt`, so regeneration never serves stale images.
-- Rate limit `generate-missing` and `POST …/storyboard` with the existing
-  `jobLimiter`.
+- Rate limit `generate-missing` and `POST …/storyboard` with a new
+  `storyboardLimiter` (60 requests per 10 min per user).
 - The desktop app's `HttpClient` already carries the cookie, so `?token=` isn't needed.
 
 ### 4.8 Cleanup
@@ -411,3 +416,32 @@ Extend the existing `SeekTooltip` (now a time label) into a card:
 | Windows service, menu/badge/details, player tooltip | ~250 lines |
 | Web frontend status, buttons, hover preview | ~150 lines |
 | Server setup | ffmpeg/ffprobe (already used for HLS), `npm run db:migrate`, restart API + worker |
+
+## 11. Implementation notes and deploying
+
+**Where the code is**
+
+| Part | Files |
+|---|---|
+| Backend | `db/migrations/006_storyboards.sql`, `schema.sql`, `queues/storyboardQueue.js`, `services/storyboardService.js`, `services/storyboardEvents.js`, `workers/storyboardWorker.js` (started from `downloadWorker.js`), `controllers/storyboardController.js`, `routes/files.js`, triggers in `downloadService.js` / `hls/hlsDownloadService.js` / `uploadService.js`, cleanup in `trashService.js`, SSE in `jobController.js`, `FFPROBE_PATH` in `config/env.js` |
+| Windows app | `Models/Storyboard.cs`, `FileItem.cs` / `FileCard.cs` (status, badge), `Services/StoryboardService.cs` (polling), `Services/StoryboardPreview.cs` (manifest, sheets, disk cache), `ApiClient.cs`, `LibraryStore.ApplyStoryboard`, card menu + header button (`LibraryView.*`), Details row, seek hover card (`PlayerControlsWindow.*`) |
+| Web frontend | `api/client.js`, `hooks/useJobStream.js`, `pages/Dashboard.jsx`, `components/FileList.jsx`, `components/MediaPlayer.jsx`, `components/VideoPlayer.jsx`, `App.css` |
+
+UI wording: the apps call storyboards **"previews"** / **"seek previews"**.
+The library header shows an image icon with a count when videos are missing
+previews; clicking it is "Generate all missing".
+
+**Tested locally:** generation with FFmpeg (gyan.dev 2024 build) on two
+7-minute test videos: keyframes every 2 s → fast mode, 2 s; every 20 s →
+exact mode, 9 s; 84 tiles, 1 sheet, progress in smooth steps. Windows app and
+web frontend build cleanly. Not yet run against a real server.
+
+**Deploy steps (server)**
+1. Pull the backend and frontend changes.
+2. `npm run db:migrate` (applies `006_storyboards.sql`).
+3. Check `ffprobe` is installed next to `ffmpeg` (`ffprobe -version`); set
+   `FFPROBE_PATH` in `.env` if it isn't on the PATH.
+4. Restart **both** the API and the worker (PM2).
+5. Build and deploy the frontend.
+6. Press **Generate previews** on one film (or "Generate all missing") and
+   watch the worker log: it prints the frames, sheets, mode and time per video.

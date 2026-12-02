@@ -249,6 +249,20 @@ public sealed class LibraryStore : IDisposable
         card.Thumbnail = MediaInfoService.LoadImage(info.ThumbnailPath);
     }
 
+    /// <summary>A file's seek-bar preview status changed (from <see cref="StoryboardService"/>).</summary>
+    public void ApplyStoryboard(StoryboardStatusItem item)
+    {
+        if (!_byId.TryGetValue(item.Id, out var card)) return;
+        var file = card.File;
+        if (file.StoryboardStatus == item.Status && file.StoryboardProgress == item.Progress
+            && file.StoryboardError == item.Error) return;
+        file.StoryboardStatus = item.Status;
+        file.StoryboardProgress = item.Progress;
+        file.StoryboardError = item.Error;
+        card.NotifyStoryboardChanged();
+        CardUpdated?.Invoke(card);
+    }
+
     private void OnInfoReady(int fileId, MediaInfo info)
     {
         if (!_byId.TryGetValue(fileId, out var card)) return;

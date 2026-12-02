@@ -45,6 +45,8 @@ public partial class PlayerControlsWindow : Window
 
     // Stream cache (exact buffered ranges, network stall detection)
     private StreamCacheProxy? _proxy;
+    private readonly StoryboardPreview? _preview; // seek-bar preview frames (owned by PlayerView)
+    private double _hoverFraction;
     private List<(double Start, double End)> _cachedRanges = [];
     private readonly List<Border> _rangeBars = [];
 
@@ -126,8 +128,9 @@ public partial class PlayerControlsWindow : Window
     /// <param name="readBytes">Bytes the player has read from the stream so far.</param>
     /// <param name="startMs">Where playback starts (resume position).</param>
     /// <param name="proxy">The local stream cache, if playback goes through one.</param>
+    /// <param name="preview">Seek-bar preview frames, if the server makes storyboards.</param>
     public PlayerControlsWindow(MediaPlayer mediaPlayer, string title, long totalBytes, Func<long?> readBytes, long startMs,
-        StreamCacheProxy? proxy)
+        StreamCacheProxy? proxy, StoryboardPreview? preview = null)
     {
         InitializeComponent();
         _mediaPlayer = mediaPlayer;
@@ -136,6 +139,8 @@ public partial class PlayerControlsWindow : Window
         _readBytes = readBytes;
         _bufferBaseMs = startMs;
         _proxy = proxy;
+        _preview = preview;
+        if (_preview is not null) _preview.Updated += OnPreviewUpdated;
         if (startMs > 0) ExpectTimeAnchor(startMs); // resuming: the first real read is at startMs
 
         _bufferTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
@@ -173,6 +178,7 @@ public partial class PlayerControlsWindow : Window
 
     private void UnsubscribeAll()
     {
+        if (_preview is not null) _preview.Updated -= OnPreviewUpdated;
         // Unsubscribed before PlayerView.Cleanup() calls Stop()/Dispose() on
         // the same _mediaPlayer - a native callback landing mid-teardown and
         // trying to marshal onto a UI thread that is itself blocked inside
@@ -816,11 +822,36 @@ public partial class PlayerControlsWindow : Window
         SeekHoverFill.Visibility = Visibility.Visible;
         SeekHoverFill.Width = x;
 
+        _hoverFraction = fraction;
         SeekTooltipText.Text = FormatTime((long)(fraction * length));
+        UpdateSeekPreview(fraction * length / 1000.0);
         SeekTooltip.Visibility = Visibility.Visible;
         SeekTooltip.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
         var tipWidth = SeekTooltip.DesiredSize.Width;
         Canvas.SetLeft(SeekTooltip, Math.Clamp(x - tipWidth / 2, 0, Math.Max(width - tipWidth, 0)));
+        // Grows upward: the card is taller once it has a preview frame.
+        Canvas.SetTop(SeekTooltip, -(SeekTooltip.DesiredSize.Height + 6));
+    }
+
+    // The storyboard frame for this time (docs/seek-preview-thumbnails.md).
+    // While its sheet is still downloading the previous frame stays up, so
+    // the card doesn't jump between sizes as the cursor moves.
+    private void UpdateSeekPreview(double seconds)
+    {
+        if (_preview is null) return;
+        var hasStoryboard = _preview.TileSize is not null;
+        SeekPreviewFrame.Visibility = hasStoryboard ? Visibility.Visible : Visibility.Collapsed;
+        if (hasStoryboard && _preview.TileAt(seconds) is { } tile) SeekPreviewImage.Source = tile;
+
+        var status = _preview.StatusText;
+        SeekPreviewStatus.Text = status ?? "";
+        SeekPreviewStatus.Visibility = status is null ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    // A sheet arrived or the storyboard became ready: refresh the card if it's up.
+    private void OnPreviewUpdated()
+    {
+        if (!_closed && SeekTooltip.Visibility == Visibility.Visible) ShowSeekHover(_hoverFraction);
     }
 
     private void OnSeekMouseEnter(object sender, MouseEventArgs e)

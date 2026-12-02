@@ -131,6 +131,29 @@ public class FileCard : INotifyPropertyChanged
         return ts.TotalHours >= 1 ? ts.ToString(@"h\:mm\:ss") : ts.ToString(@"m\:ss");
     }
 
+    // ───── Seek-bar previews (docs/seek-preview-thumbnails.md) ─────
+
+    /// <summary>Poster badge while the server makes this video's storyboard; null otherwise.</summary>
+    public string? StoryboardBadge => File.StoryboardStatus switch
+    {
+        "processing" => $"Previews {File.StoryboardProgress}%",
+        "queued" => "Previews queued",
+        _ => null,
+    };
+    public bool HasStoryboardBadge => StoryboardBadge is not null;
+
+    /// <summary>The Details row: what state this video's previews are in.</summary>
+    public string StoryboardLabel => File.StoryboardStatus switch
+    {
+        "ready" => "Ready",
+        "processing" => $"Generating… {File.StoryboardProgress}%",
+        "queued" => "Queued",
+        "failed" => string.IsNullOrWhiteSpace(File.StoryboardError) ? "Failed" : $"Failed: {File.StoryboardError}",
+        _ => "None",
+    };
+
+    public void NotifyStoryboardChanged() => RaiseAll();
+
     public event PropertyChangedEventHandler? PropertyChanged;
     private void RaiseAll() => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(string.Empty));
 }
