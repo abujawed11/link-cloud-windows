@@ -100,7 +100,11 @@ public partial class PlayerControlsWindow : Window
 
     // Volume state
     private bool _volumeDragging;
-    private int _volume = 100;
+    // Restored from the last session; saved back when the player closes.
+    private int _volume = Math.Clamp(AppSettings.Current.PlayerVolume, 0, 100);
+    // Tracked here rather than read from libvlc: MediaPlayer.Mute is unreliable
+    // until the audio output exists, and it is re-applied on every Playing.
+    private bool _muted = AppSettings.Current.PlayerMuted;
 
     // Set when this window closes. PlayerView disposes the native player right
     // after that, but WPF can still deliver events here afterwards (MouseLeave
@@ -166,13 +170,14 @@ public partial class PlayerControlsWindow : Window
 
         Loaded += (_, _) =>
         {
-            SetVolume(_volume, showFlash: false);
+            ApplyVolume(); // not SetVolume: that would clear a restored mute
+            RenderVolume();
             BottomBar.Opacity = 0;
             SetBuffering(true, "Loading...");
             _hideTimer.Start();
             _bufferTimer.Start();
         };
-        Closing += (_, _) => _closed = true;
+        Closing += (_, _) => { _closed = true; SaveVolume(); };
         Closed += (_, _) => { _closed = true; UnsubscribeAll(); };
     }
 
@@ -455,6 +460,7 @@ public partial class PlayerControlsWindow : Window
         SetBuffering(false);
         RestartHideTimer();
         if (_reapplyTracks) ReapplyTracksWhenReady();
+        ApplyVolume(); // libvlc can drop volume/mute set before audio started
         // Safety net in case no TimeChanged arrives (unusual streams).
         if (!_revealed)
         {
@@ -885,8 +891,8 @@ public partial class PlayerControlsWindow : Window
     {
         if (_closed) return;
         _volume = Math.Clamp(volume, 0, 100);
-        _mediaPlayer.Volume = _volume;
-        if (_mediaPlayer.Mute && _volume > 0) _mediaPlayer.Mute = false;
+        if (_muted && _volume > 0) _muted = false;
+        ApplyVolume();
         RenderVolume();
         if (showFlash) Flash(VolumeIconKey(), $"{_volume}%");
     }
@@ -894,17 +900,34 @@ public partial class PlayerControlsWindow : Window
     private void ToggleMute()
     {
         if (_closed) return;
-        _mediaPlayer.Mute = !_mediaPlayer.Mute;
+        _muted = !_muted;
+        ApplyVolume();
         RenderVolume();
         Flash(VolumeIconKey());
     }
 
+    private void ApplyVolume()
+    {
+        if (_closed) return;
+        _mediaPlayer.Volume = _volume;
+        _mediaPlayer.Mute = _muted;
+    }
+
+    private void SaveVolume()
+    {
+        var settings = AppSettings.Current;
+        if (settings.PlayerVolume == _volume && settings.PlayerMuted == _muted) return;
+        settings.PlayerVolume = _volume;
+        settings.PlayerMuted = _muted;
+        settings.Save();
+    }
+
     private string VolumeIconKey() =>
-        _mediaPlayer.Mute || _volume == 0 ? "IconVolumeOff" : _volume < 50 ? "IconVolumeLow" : "IconVolume";
+        _muted || _volume == 0 ? "IconVolumeOff" : _volume < 50 ? "IconVolumeLow" : "IconVolume";
 
     private void RenderVolume()
     {
-        var shown = _mediaPlayer.Mute ? 0 : _volume;
+        var shown = _muted ? 0 : _volume;
         VolumeFill.Width = shown / 100.0 * VolumeTrackWidth;
         Canvas.SetLeft(VolumeThumb, shown / 100.0 * VolumeTrackWidth - VolumeThumb.Width / 2);
         VolumeIcon.Data = (Geometry)FindResource(VolumeIconKey());

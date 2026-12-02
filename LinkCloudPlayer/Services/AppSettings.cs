@@ -20,6 +20,12 @@ public sealed class AppSettings
     /// <summary>"Allow download" switch in the Copy share link menu (decision 2: on by default).</summary>
     public bool ShareAllowDownload { get; set; } = true;
 
+    /// <summary>Player volume (0-100), restored for every video opened.</summary>
+    public int PlayerVolume { get; set; } = 100;
+
+    /// <summary>Player mute state, restored for every video opened.</summary>
+    public bool PlayerMuted { get; set; }
+
     private static readonly JsonSerializerOptions WriteOptions = new() { WriteIndented = true };
     private static AppSettings? _current;
     public static AppSettings Current => _current ??= Load();
