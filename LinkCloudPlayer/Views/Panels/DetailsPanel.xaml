@@ -1,0 +1,75 @@
+<UserControl x:Class="LinkCloudPlayer.Views.Panels.DetailsPanel"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <StackPanel Margin="24,0,24,28">
+        <Border x:Name="ThumbBox" Height="220" CornerRadius="6" Background="#2B2B2B" Margin="0,0,0,16">
+            <Border CornerRadius="6">
+                <Border.Background>
+                    <ImageBrush x:Name="Thumb" Stretch="UniformToFill" />
+                </Border.Background>
+            </Border>
+        </Border>
+
+        <TextBlock x:Name="TitleText" FontSize="22" FontWeight="Bold" TextWrapping="Wrap" />
+        <TextBlock x:Name="MetaText" FontSize="13" Foreground="#B3B3B3" Margin="0,6,0,0" TextWrapping="Wrap" />
+
+        <WrapPanel Margin="0,16,0,4">
+            <Button x:Name="PlayButton" Style="{StaticResource DialogPrimaryButton}" Margin="0,0,8,8" Click="OnPlay">
+                <StackPanel Orientation="Horizontal">
+                    <TextBlock Style="{StaticResource IconGlyph}" Text="&#xE768;" FontSize="13" />
+                    <TextBlock x:Name="PlayText" Text="Play" Margin="8,0,0,0" />
+                </StackPanel>
+            </Button>
+            <Button Style="{StaticResource DialogButton}" Margin="0,0,8,8" Click="OnDownload">
+                <StackPanel Orientation="Horizontal">
+                    <TextBlock Style="{StaticResource IconGlyph}" Text="&#xE896;" FontSize="13" />
+                    <TextBlock Text="Download" Margin="8,0,0,0" />
+                </StackPanel>
+            </Button>
+            <Button Style="{StaticResource DialogButton}" Margin="0,0,8,8" Click="OnRename">
+                <StackPanel Orientation="Horizontal">
+                    <TextBlock Style="{StaticResource IconGlyph}" Text="&#xE8AC;" FontSize="13" />
+                    <TextBlock Text="Rename" Margin="8,0,0,0" />
+                </StackPanel>
+            </Button>
+        </WrapPanel>
+
+        <TextBlock Text="Details" FontSize="15" FontWeight="SemiBold" Margin="0,18,0,8" />
+        <Grid x:Name="InfoGrid">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="130" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+        </Grid>
+        <TextBlock x:Name="ProbingText" FontSize="12" Foreground="#8C8C8C" Margin="0,8,0,0" TextWrapping="Wrap"
+                   Visibility="Collapsed" />
+
+        <DockPanel Margin="0,24,0,8">
+            <Button DockPanel.Dock="Right" Style="{StaticResource PanelButton}" Click="OnNewLink">
+                <StackPanel Orientation="Horizontal">
+                    <TextBlock Style="{StaticResource IconGlyph}" Text="&#xE71B;" FontSize="12" />
+                    <TextBlock Text="Copy new link" Margin="6,0,0,0" />
+                </StackPanel>
+            </Button>
+            <TextBlock Text="Share links" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center" />
+        </DockPanel>
+        <TextBlock x:Name="SharesText" FontSize="13" Foreground="#8C8C8C" TextWrapping="Wrap" />
+        <ItemsControl x:Name="SharesList">
+            <ItemsControl.ItemTemplate>
+                <DataTemplate>
+                    <Border Background="#222" CornerRadius="6" Padding="12,10" Margin="0,0,0,8">
+                        <DockPanel>
+                            <Button DockPanel.Dock="Right" Style="{StaticResource PanelDangerButton}" Content="Revoke"
+                                    VerticalAlignment="Center" Click="OnRevoke" Margin="8,0,0,0" />
+                            <StackPanel>
+                                <TextBlock Text="{Binding ExpiresLabel}" FontSize="13" FontWeight="SemiBold" />
+                                <TextBlock Text="{Binding Summary}" FontSize="12" Foreground="#B3B3B3" Margin="0,3,0,0"
+                                           TextWrapping="Wrap" />
+                            </StackPanel>
+                        </DockPanel>
+                    </Border>
+                </DataTemplate>
+            </ItemsControl.ItemTemplate>
+        </ItemsControl>
+    </StackPanel>
+</UserControl>

@@ -4,6 +4,10 @@
              xmlns:local="clr-namespace:LinkCloudPlayer"
              StartupUri="MainWindow.xaml">
     <Application.Resources>
+        <ResourceDictionary>
+        <ResourceDictionary.MergedDictionaries>
+            <ResourceDictionary Source="Themes/Controls.xaml" />
+        </ResourceDictionary.MergedDictionaries>
         <!-- Slim dark vertical scrollbars app-wide -->
         <Style TargetType="ScrollBar">
             <Style.Triggers>
@@ -37,5 +41,6 @@
                 </Trigger>
             </Style.Triggers>
         </Style>
+        </ResourceDictionary>
     </Application.Resources>
 </Application>

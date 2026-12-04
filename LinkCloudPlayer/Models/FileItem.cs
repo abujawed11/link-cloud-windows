@@ -10,6 +10,10 @@ public class FileItem
     [JsonPropertyName("original_name")]
     public string OriginalName { get; set; } = "";
 
+    /// <summary>Name the user gave it (rename); null = use <see cref="OriginalName"/>.</summary>
+    [JsonPropertyName("display_name")]
+    public string? DisplayName { get; set; }
+
     [JsonPropertyName("size_bytes")]
     public long SizeBytes { get; set; }
 
@@ -21,6 +25,60 @@ public class FileItem
 
     [JsonPropertyName("created_at")]
     public DateTime CreatedAt { get; set; }
+
+    /// <summary>Only set for files listed from the Trash.</summary>
+    [JsonPropertyName("deleted_at")]
+    public DateTime? DeletedAt { get; set; }
+
+    /// <summary>When the Trash sweep deletes it for good (Trash listing only).</summary>
+    [JsonPropertyName("purge_at")]
+    public DateTime? PurgeAt { get; set; }
+
+    /// <summary>Watch state, when listed with <c>?include=state</c> (null = never played or marked).</summary>
+    [JsonPropertyName("state")]
+    public FileState? State { get; set; }
+
+    /// <summary>
+    /// Seek-bar preview thumbnails: "none" | "queued" | "processing" | "ready" | "failed"
+    /// (docs/seek-preview-thumbnails.md). Older servers don't send it: treated as "none".
+    /// </summary>
+    [JsonPropertyName("storyboard_status")]
+    public string StoryboardStatus { get; set; } = "none";
+
+    /// <summary>0–100 while <see cref="StoryboardStatus"/> is "processing".</summary>
+    [JsonPropertyName("storyboard_progress")]
+    public int StoryboardProgress { get; set; }
+
+    /// <summary>Why generation failed (status "failed").</summary>
+    [JsonPropertyName("storyboard_error")]
+    public string? StoryboardError { get; set; }
+
+    public bool StoryboardReady => StoryboardStatus == "ready";
+    public bool StoryboardBusy => StoryboardStatus is "queued" or "processing";
+
+    public bool HasDisplayName =>!string.IsNullOrWhiteSpace(DisplayName);
+
+    /// <summary>
+    /// File name to save a download under: the display name plus the original
+    /// extension (decision 5 in feature-roadmap.md), else the original name.
+    /// Characters Windows doesn't allow in file names are replaced.
+    /// </summary>
+    public string DownloadFileName
+    {
+        get
+        {
+            var name = OriginalName;
+            if (HasDisplayName)
+            {
+                var ext = System.IO.Path.GetExtension(OriginalName);
+                var display = DisplayName!.Trim();
+                name = display.EndsWith(ext, StringComparison.OrdinalIgnoreCase) ? display : display + ext;
+            }
+            var invalid = System.IO.Path.GetInvalidFileNameChars();
+            var clean = new string(name.Select(ch => invalid.Contains(ch) ? '_' : ch).ToArray()).Trim().TrimEnd('.');
+            return clean.Length > 0 ? clean : "download";
+        }
+    }
 
     public bool IsVideo => (MimeType ?? "").StartsWith("video/");
     public bool IsAudio => (MimeType ?? "").StartsWith("audio/");

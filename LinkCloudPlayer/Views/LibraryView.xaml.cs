@@ -1,4 +1,3 @@
-using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
@@ -6,15 +5,22 @@ using System.Windows.Data;
 using System.Windows.Input;
 using LinkCloudPlayer.Models;
 using LinkCloudPlayer.Services;
+using LinkCloudPlayer.Views.Controls;
 
 namespace LinkCloudPlayer.Views;
 
+/// <summary>
+/// Home screen: hero, Continue Watching, My List, the library grid. Video actions
+/// (menu, share, download, delete, rename, multi-select, panels) are in
+/// LibraryView.Actions.cs.
+/// </summary>
 public partial class LibraryView : UserControl
 {
-    private readonly ApiClient _apiClient;
-    private readonly MediaInfoService _mediaInfo;
-    private readonly WatchProgressStore _progress;
-    private readonly ObservableCollection<FileCard> _cards = [];
+    private readonly LibraryStore _store;
+    private readonly ToastHost _toasts;
+    private readonly DialogHost _dialogs;
+    private readonly DownloadManager _downloads;
+    private readonly StoryboardService _storyboards;
     private readonly ICollectionView _libraryView;
     private FileCard? _heroCard;
     private FileCard? _resumeCard;
@@ -25,23 +31,31 @@ public partial class LibraryView : UserControl
     public event Action<FileItem, string, long>? PlayRequested;
     public event Action? LoggedOut;
 
-    public LibraryView(ApiClient apiClient, User user, MediaInfoService mediaInfo, WatchProgressStore progress)
+    public LibraryView(User user, LibraryStore store, ToastHost toasts, DialogHost dialogs, DownloadManager downloads,
+        StoryboardService storyboards)
     {
         InitializeComponent();
-        _apiClient = apiClient;
-        _mediaInfo = mediaInfo;
-        _progress = progress;
+        _store = store;
+        _storyboards = storyboards;
+        _toasts = toasts;
+        _dialogs = dialogs;
+        _downloads = downloads;
         UserEmailText.Text = user.Email;
         AvatarText.Text = user.Email.Length > 0 ? user.Email[..1].ToUpperInvariant() : "?";
 
-        _libraryView = new CollectionViewSource { Source = _cards }.View;
+        _libraryView = new CollectionViewSource { Source = _store.Cards }.View;
         _libraryView.Filter = MatchesSearch;
         LibraryList.ItemsSource = _libraryView;
 
-        _mediaInfo.InfoReady += OnInfoReady;
+        _store.Changed += RebuildSections;
+        _store.CardUpdated += OnCardUpdated;
+        _store.Changed += UpdateStoryboardButton;
+        _downloads.ItemChanged += OnDownloadChanged;
+        UpdateDownloadsBadge();
 
         Loaded += async (_, _) =>
         {
+            Focus();
             if (!_loadedOnce)
             {
                 _loadedOnce = true;
@@ -55,19 +69,10 @@ public partial class LibraryView : UserControl
     private async Task RefreshAsync()
     {
         HideError();
+        ClearSelection();
         try
         {
-            var files = await _apiClient.GetFilesAsync();
-            _cards.Clear();
-            foreach (var file in files.OrderByDescending(f => f.CreatedAt))
-            {
-                var card = new FileCard(file) { Progress = _progress.Get(file.Id) };
-                var info = _mediaInfo.GetCached(file);
-                if (info is not null) ApplyInfo(card, info);
-                if (card.IsPlayable && MediaInfoService.NeedsGeneration(info)) _mediaInfo.Enqueue(file);
-                _cards.Add(card);
-            }
-            RebuildSections();
+            await _store.RefreshAsync(); // raises Changed -> RebuildSections
         }
         catch (Exception ex)
         {
@@ -75,42 +80,38 @@ public partial class LibraryView : UserControl
         }
     }
 
-    private static void ApplyInfo(FileCard card, MediaInfo info)
+    private void OnCardUpdated(FileCard card)
     {
-        card.Info = info;
-        card.Thumbnail = MediaInfoService.LoadImage(info.ThumbnailPath);
-    }
-
-    private void OnInfoReady(int fileId, MediaInfo info)
-    {
-        var card = _cards.FirstOrDefault(c => c.File.Id == fileId);
-        if (card is null) return;
-        ApplyInfo(card, info);
         if (ReferenceEquals(card, _heroCard)) ShowHero(card);
+        RefreshDetailsIfShowing(card);
+        UpdateStoryboardButton();
     }
 
     /// <summary>Called by MainWindow when the user comes back from the player.</summary>
     public void OnReturnedFromPlayer()
     {
-        foreach (var card in _cards) card.Progress = _progress.Get(card.File.Id);
-        RebuildSections();
+        _store.ReloadProgress(); // raises Changed -> RebuildSections
         // Restore the scroll position once layout has run again.
-        Dispatcher.BeginInvoke(() => MainScroll.ScrollToVerticalOffset(_savedScrollOffset),
-            System.Windows.Threading.DispatcherPriority.Loaded);
+        Dispatcher.BeginInvoke(() =>
+        {
+            MainScroll.ScrollToVerticalOffset(_savedScrollOffset);
+            Focus();
+        }, System.Windows.Threading.DispatcherPriority.Loaded);
     }
 
     private void RebuildSections()
     {
         var searching = SearchBox.Text.Trim().Length > 0;
 
-        var continueCards = _cards
-            .Where(c => c.HasProgress)
-            .OrderByDescending(c => c.Progress!.UpdatedAt)
-            .ToList();
+        var continueCards = _store.ContinueWatching.ToList();
         ContinueList.ItemsSource = continueCards;
         ContinueSection.Visibility = !searching && continueCards.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
 
-        _heroCard = continueCards.FirstOrDefault() ?? _cards.FirstOrDefault(c => c.File.IsVideo);
+        var favoriteCards = _store.Favorites.ToList();
+        FavoritesList.ItemsSource = favoriteCards;
+        FavoritesSection.Visibility = !searching && favoriteCards.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+
+        _heroCard = continueCards.FirstOrDefault() ?? _store.Cards.FirstOrDefault(c => c.File.IsVideo);
         if (!searching && _heroCard is not null) ShowHero(_heroCard);
         else Hero.Visibility = Visibility.Collapsed;
 
@@ -122,6 +123,7 @@ public partial class LibraryView : UserControl
         LibraryHeader.Text = searching ? $"Results for \"{SearchBox.Text.Trim()}\"" : "My Library";
         EmptyText.Text = searching ? "No titles match your search." : "Your library is empty. Files you download on the server will show up here.";
         EmptyText.Visibility = visibleCount == 0 ? Visibility.Visible : Visibility.Collapsed;
+        UpdateSelectionBar();
     }
 
     private void ShowHero(FileCard card)
@@ -166,7 +168,12 @@ public partial class LibraryView : UserControl
 
     private void OnSearchKeyDown(object sender, KeyEventArgs e)
     {
-        if (e.Key == Key.Escape) SearchBox.Clear();
+        if (e.Key == Key.Escape)
+        {
+            if (SearchBox.Text.Length > 0) SearchBox.Clear();
+            else Focus();
+            e.Handled = true;
+        }
     }
 
     // ───────────────────────── Playing ─────────────────────────
@@ -174,6 +181,27 @@ public partial class LibraryView : UserControl
     private void OnCardClick(object sender, MouseButtonEventArgs e)
     {
         if ((sender as FrameworkElement)?.DataContext is not FileCard card) return;
+        Focus();
+
+        // Multi-select: Ctrl+click toggles, Shift+click selects a range, and
+        // while anything is selected a plain click toggles too.
+        if ((Keyboard.Modifiers & ModifierKeys.Control) != 0 || (IsSelecting && Keyboard.Modifiers == ModifierKeys.None))
+        {
+            ToggleSelected(card);
+            return;
+        }
+        if ((Keyboard.Modifiers & ModifierKeys.Shift) != 0)
+        {
+            SelectRange(card);
+            return;
+        }
+
+        Open(card);
+    }
+
+    /// <summary>Plays the card, offering to resume if it was watched part-way.</summary>
+    private void Open(FileCard card)
+    {
         if (!card.IsPlayable)
         {
             ShowError($"\"{card.File.OriginalName}\" doesn't look like a playable video/audio file.");
@@ -186,6 +214,7 @@ public partial class LibraryView : UserControl
     private void Play(FileCard card, long startMs)
     {
         HideError();
+        SidePanelHost.Close();
         _savedScrollOffset = MainScroll.VerticalOffset;
         PlayRequested?.Invoke(card.File, card.DisplayTitle, startMs);
     }
@@ -198,19 +227,6 @@ public partial class LibraryView : UserControl
     private void OnHeroRestart(object sender, RoutedEventArgs e)
     {
         if (_heroCard is not null) Play(_heroCard, 0);
-    }
-
-    private void OnMenuPlayFromStart(object sender, RoutedEventArgs e)
-    {
-        if ((sender as FrameworkElement)?.DataContext is FileCard card && card.IsPlayable) Play(card, 0);
-    }
-
-    private void OnMenuRemoveProgress(object sender, RoutedEventArgs e)
-    {
-        if ((sender as FrameworkElement)?.DataContext is not FileCard card) return;
-        _progress.Remove(card.File.Id);
-        card.Progress = null;
-        RebuildSections();
     }
 
     // ───────────────────────── Resume prompt ─────────────────────────
@@ -255,6 +271,10 @@ public partial class LibraryView : UserControl
             HideResumePrompt();
             e.Handled = true;
         }
+        else if (HandleShortcut(e))
+        {
+            e.Handled = true;
+        }
         base.OnPreviewKeyDown(e);
     }
 
@@ -269,7 +289,9 @@ public partial class LibraryView : UserControl
 
     private void OnLogoutClick(object sender, RoutedEventArgs e)
     {
-        _mediaInfo.InfoReady -= OnInfoReady;
+        _store.Changed -= RebuildSections;
+        _store.CardUpdated -= OnCardUpdated;
+        _downloads.ItemChanged -= OnDownloadChanged;
         LoggedOut?.Invoke();
     }
 

@@ -1,8 +1,16 @@
 ﻿<Window x:Class="LinkCloudPlayer.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:controls="clr-namespace:LinkCloudPlayer.Views.Controls"
         Title="Link Cloud Player" Height="820" Width="1320" MinWidth="900" MinHeight="560"
+        Icon="/Assets/app.ico"
         WindowStartupLocation="CenterScreen"
         Background="#141414">
-    <ContentControl x:Name="RootContent" Focusable="False" />
+    <Grid>
+        <ContentControl x:Name="RootContent" Focusable="False" />
+        <!-- Shared overlays (feature-roadmap.md, Phase 0). Note: while a video is
+             playing, its native video surface draws over these. -->
+        <controls:DialogHost x:Name="Dialogs" />
+        <controls:ToastHost x:Name="Toasts" />
+    </Grid>
 </Window>

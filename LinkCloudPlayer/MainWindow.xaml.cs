@@ -1,6 +1,8 @@
 ﻿using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Interop;
+using LibVLCSharp.Shared;
 using LinkCloudPlayer.Models;
 using LinkCloudPlayer.Services;
 using LinkCloudPlayer.Views;
@@ -16,13 +18,23 @@ public partial class MainWindow : Window
     private ApiClient? _apiClient;
     private LibraryView? _library;
     private MediaInfoService? _mediaInfo;
-    private readonly WatchProgressStore _progress = new();
+    private LibraryStore? _store;
+    private DownloadManager? _downloads;
+    private ProgressSync? _sync;
+    private StoryboardService? _storyboards;
+    private CancellationTokenSource? _openCts;
 
     public MainWindow()
     {
         InitializeComponent();
         SourceInitialized += (_, _) => UseDarkTitleBar();
-        Closed += (_, _) => _mediaInfo?.Dispose();
+        Closed += (_, _) =>
+        {
+            _downloads?.CancelAll();
+            _mediaInfo?.Dispose();
+            _storyboards?.Dispose();
+            _sync?.Dispose(); // anything not yet sent stays queued on disk for next time
+        };
         ShowLogin();
     }
 
@@ -38,12 +50,29 @@ public partial class MainWindow : Window
         _apiClient = apiClient;
         _mediaInfo?.Dispose();
         _mediaInfo = new MediaInfoService(apiClient.BuildStreamUrl);
+        _storyboards?.Dispose();
+        _store?.Dispose();
+        _sync?.Dispose();
+        _sync = new ProgressSync(apiClient, user.Id, () => TryRenewSessionAsync(apiClient));
+        _store = new LibraryStore(apiClient, _mediaInfo, _sync);
+        _storyboards = new StoryboardService(apiClient, _store);
 
-        _library = new LibraryView(apiClient, user, _mediaInfo, _progress);
+        _downloads?.CancelAll();
+        _downloads = new DownloadManager(apiClient, () => TryRenewSessionAsync(apiClient));
+
+        _library = new LibraryView(user, _store, Toasts, Dialogs, _downloads, _storyboards);
         _library.PlayRequested += OpenPlayer;
         _library.LoggedOut += () =>
         {
             CredentialStore.Clear();
+            _downloads?.CancelAll();
+            _downloads = null;
+            _storyboards?.Dispose();
+            _storyboards = null;
+            _store?.Dispose();
+            _store = null;
+            _sync?.Dispose();
+            _sync = null;
             _mediaInfo?.Dispose();
             _mediaInfo = null;
             _library = null;
@@ -52,22 +81,150 @@ public partial class MainWindow : Window
         RootContent.Content = _library;
     }
 
-    private void OpenPlayer(FileItem file, string title, long startMs)
+    // Shows a loading screen straight away, then gets the player engine
+    // (normally already warmed up at startup) and the local stream cache
+    // ready in the background, and only then swaps in the real player.
+    //
+    // Smoothness:
+    //  - nothing slow runs on the UI thread while the loading screen is up
+    //    (the proxy's HTTP probe and disk setup run on the thread pool), so
+    //    it appears at once and its spinner never hitches;
+    //  - the loading screen stays up until the player's own startup cover
+    //    (which looks identical, spinner in phase) has drawn on top of it,
+    //    so there is no blank frame or jump at the handoff.
+    private async void OpenPlayer(FileItem file, string title, long startMs)
     {
-        if (_apiClient is null) return;
+        if (_apiClient is null || _sync is null) return;
+        var sync = _sync;
+        _openCts?.Cancel();
+        var cts = _openCts = new CancellationTokenSource();
         if (_mediaInfo is not null) _mediaInfo.Paused = true; // keep bandwidth for playback
 
-        var player = new PlayerView(file, title, _apiClient.BuildStreamUrl(file.Id), startMs, _progress);
+        // The loading screen and, later, the player share one container, so
+        // the player can be added (hidden) underneath before the loading
+        // screen is removed. Moving either into a different parent would
+        // unload it - for PlayerView that means shutting playback down.
+        var stage = new Grid();
+        var loading = new PlayerLoadingView(title);
+        loading.CancelRequested += () =>
+        {
+            cts.Cancel();
+            if (ReferenceEquals(RootContent.Content, stage)) ReturnToLibrary();
+        };
+        stage.Children.Add(loading);
+        RootContent.Content = stage;
+        Title = $"{title} - Link Cloud Player";
+
+        var originUrl = _apiClient.BuildStreamUrl(file.Id);
+        LibVLC libVlc;
+        StreamCacheProxy? proxy = null;
+        var apiClient = _apiClient;
+        var proxyTask = Task.Run(() => StartProxyAsync(originUrl, ct => RenewStreamUrlAsync(apiClient, file.Id), cts.Token));
+        try
+        {
+            libVlc = await PlayerEngine.GetAsync();
+            proxy = await proxyTask;
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested)
+        {
+            return;
+        }
+        catch (Exception ex)
+        {
+            App.LogToFile("OpenPlayer", ex);
+            // The engine failed; don't leave a started proxy downloading in the background.
+            _ = proxyTask.ContinueWith(t => { if (t.IsCompletedSuccessfully) t.Result?.Dispose(); },
+                TaskScheduler.Default);
+            if (ReferenceEquals(RootContent.Content, stage))
+                loading.ShowError($"Couldn't start the player: {ex.Message}");
+            return;
+        }
+
+        // Backed out (or picked something else) while this was loading.
+        if (cts.IsCancellationRequested || !ReferenceEquals(RootContent.Content, stage))
+        {
+            proxy?.Dispose();
+            return;
+        }
+
+        // Hidden (not Collapsed): it is laid out and loaded, so its controls
+        // overlay opens and draws its cover, but the native video surface
+        // stays hidden until the loading screen is gone.
+        var preview = new StoryboardPreview(apiClient, _storyboards, file); // owned by the player from here
+        var player = new PlayerView(file, title, libVlc, () => apiClient.BuildStreamUrl(file.Id), proxy, startMs, sync, preview)
+        {
+            Visibility = Visibility.Hidden,
+        };
         player.CloseRequested += () =>
         {
             player.Shutdown(); // saves progress before the library re-reads it
-            RootContent.Content = _library;
-            if (_mediaInfo is not null) _mediaInfo.Paused = false;
-            _library?.OnReturnedFromPlayer();
+            ReturnToLibrary();
         };
-        RootContent.Content = player;
-        Title = $"{title} - Link Cloud Player";
-        player.Unloaded += (_, _) => Title = "Link Cloud Player";
+        player.Ready += () =>
+        {
+            stage.Children.Remove(loading);
+            player.Visibility = Visibility.Visible;
+        };
+        stage.Children.Insert(0, player);
+    }
+
+    // The local caching proxy (see StreamCacheProxy). If it can't start -
+    // server unreachable, no Range support, disk full - playback falls back
+    // to VLC streaming the server URL directly.
+    private static async Task<StreamCacheProxy?> StartProxyAsync(string originUrl,
+        Func<CancellationToken, Task<string?>> renewUrl, CancellationToken ct)
+    {
+        try
+        {
+            return await StreamCacheProxy.StartAsync(originUrl, renewUrl, ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write("stream.log", $"stream cache unavailable, streaming directly: {ex.Message}");
+            return null;
+        }
+    }
+
+    // Called by the stream cache (on a background thread) when the server
+    // rejects the stream URL mid-playback - normally because the login token
+    // in it expired. If the session really has expired, signs in again with
+    // the saved login (only possible if "remember me" was used), which
+    // refreshes the token cookie that BuildStreamUrl reads. Null = can't.
+    private static async Task<string?> RenewStreamUrlAsync(ApiClient apiClient, int fileId) =>
+        await TryRenewSessionAsync(apiClient) ? apiClient.BuildStreamUrl(fileId) : null;
+
+    // True if the session is valid, signing in again with the saved login
+    // (only there if "remember me" was used) when it has expired.
+    private static async Task<bool> TryRenewSessionAsync(ApiClient apiClient)
+    {
+        try
+        {
+            if (await apiClient.MeAsync() is not null) return true;
+            var saved = CredentialStore.Load();
+            if (saved is null
+                || !Uri.TryCreate(saved.ServerUrl, UriKind.Absolute, out var savedUri)
+                || Uri.Compare(savedUri, apiClient.BaseUri, UriComponents.SchemeAndServer, UriFormat.Unescaped, StringComparison.OrdinalIgnoreCase) != 0)
+                return false;
+            await apiClient.LoginAsync(saved.Email, saved.Password);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write("stream.log", $"session renew failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    private void ReturnToLibrary()
+    {
+        RootContent.Content = _library;
+        Title = "Link Cloud Player";
+        if (_mediaInfo is not null) _mediaInfo.Paused = false;
+        _library?.OnReturnedFromPlayer();
     }
 
     // Windows 10 (20H1+) / 11: dark caption bar so it matches the app.

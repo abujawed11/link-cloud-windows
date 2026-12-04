@@ -18,6 +18,10 @@ public class MediaInfo
     public int Width { get; set; }
     public int Height { get; set; }
     public List<string> AudioLanguages { get; set; } = [];
+    // Added later; null in cache entries written before them (shown as unknown).
+    public string? VideoCodec { get; set; }
+    public List<string>? AudioCodecs { get; set; }
+    public List<string>? SubtitleLanguages { get; set; }
     public string? ThumbnailPath { get; set; }
     public bool Failed { get; set; }
     public DateTime GeneratedAt { get; set; }
@@ -151,6 +155,8 @@ public sealed class MediaInfoService : IDisposable
 
         int width = 0, height = 0;
         info.DurationMs = media.Duration;
+        info.AudioCodecs = [];
+        info.SubtitleLanguages = [];
         foreach (var track in media.Tracks)
         {
             if (track.TrackType == TrackType.Video && width == 0)
@@ -158,6 +164,7 @@ public sealed class MediaInfoService : IDisposable
                 var v = track.Data.Video;
                 width = (int)v.Width;
                 height = (int)v.Height;
+                info.VideoCodec = CodecNames.FromFourCC(track.Codec);
                 if (v.SarNum > 0 && v.SarDen > 0 && v.SarNum != v.SarDen)
                     width = (int)(width * (double)v.SarNum / v.SarDen);
             }
@@ -165,6 +172,13 @@ public sealed class MediaInfoService : IDisposable
             {
                 var lang = LanguageNames.FromCode(track.Language);
                 if (lang is not null && !info.AudioLanguages.Contains(lang)) info.AudioLanguages.Add(lang);
+                var codec = CodecNames.FromFourCC(track.Codec);
+                if (codec is not null && !info.AudioCodecs.Contains(codec)) info.AudioCodecs.Add(codec);
+            }
+            else if (track.TrackType == TrackType.Text)
+            {
+                var lang = LanguageNames.FromCode(track.Language) ?? "Unknown";
+                if (!info.SubtitleLanguages.Contains(lang)) info.SubtitleLanguages.Add(lang);
             }
         }
         info.Width = width;
@@ -303,5 +317,30 @@ public sealed class MediaInfoService : IDisposable
         _queue.Writer.TryComplete();
         // The LibVLC instance is left for the GC/process exit: disposing it
         // while the worker might still be mid-frame-grab risks a native crash.
+    }
+}
+
+/// <summary>Readable names for LibVLC's four-character codec codes.</summary>
+internal static class CodecNames
+{
+    private static readonly Dictionary<string, string> Known = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["h264"] = "H.264", ["avc1"] = "H.264", ["hevc"] = "HEVC (H.265)", ["h265"] = "HEVC (H.265)",
+        ["av01"] = "AV1", ["vp90"] = "VP9", ["vp80"] = "VP8", ["mp4v"] = "MPEG-4", ["mpgv"] = "MPEG-2",
+        ["xvid"] = "Xvid", ["div3"] = "DivX", ["wmv3"] = "WMV", ["mjpg"] = "MJPEG",
+        ["mp4a"] = "AAC", ["a52 "] = "Dolby Digital (AC-3)", ["eac3"] = "Dolby Digital Plus (E-AC-3)",
+        ["dts "] = "DTS", ["mlp "] = "Dolby TrueHD", ["trhd"] = "Dolby TrueHD", ["opus"] = "Opus",
+        ["vorb"] = "Vorbis", ["mpga"] = "MP3", ["mp3 "] = "MP3", ["flac"] = "FLAC", ["alac"] = "ALAC",
+        ["araw"] = "PCM", ["s16l"] = "PCM", ["wma2"] = "WMA",
+    };
+
+    public static string? FromFourCC(uint code)
+    {
+        if (code == 0) return null;
+        var chars = new[] { (char)(code & 0xFF), (char)((code >> 8) & 0xFF), (char)((code >> 16) & 0xFF), (char)((code >> 24) & 0xFF) };
+        var fourcc = new string(chars);
+        if (Known.TryGetValue(fourcc, out var name)) return name;
+        var trimmed = fourcc.Trim('\0', ' ');
+        return trimmed.All(c => c is >= ' ' and <= '~') && trimmed.Length > 0 ? trimmed.ToUpperInvariant() : null;
     }
 }

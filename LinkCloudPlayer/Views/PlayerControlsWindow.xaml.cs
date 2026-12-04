@@ -5,6 +5,7 @@ using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Threading;
 using LibVLCSharp.Shared;
+using LinkCloudPlayer.Services;
 using MediaPlayer = LibVLCSharp.Shared.MediaPlayer;
 using Microsoft.Win32;
 
@@ -12,8 +13,8 @@ namespace LinkCloudPlayer.Views;
 
 // A separate, borderless window overlaid on top of PlayerView's video
 // surface, spanning its ENTIRE area (not just a bottom bar). Necessary
-// because LibVLCSharp's VideoView hosts a native child window (HwndHost) for
-// rendering, and a child HWND both paints over AND captures mouse input
+// because the video is rendered into a native child window (VideoSurface, an HwndHost), and
+// a child HWND both paints over AND captures mouse input
 // ahead of ordinary WPF siblings in the same window ("airspace") - any WPF
 // control placed directly in PlayerView would be invisible and
 // unclickable. PlayerView keeps this window positioned over its
@@ -35,12 +36,59 @@ public partial class PlayerControlsWindow : Window
     private readonly DispatcherTimer _hideTimer;
     private readonly DispatcherTimer _bufferTimer;
 
-    // Buffered-range estimate (see UpdateBuffered)
+    // Buffered-range estimate (see UpdateBuffered) - used only without a proxy
     private readonly long _totalBytes;
     private readonly Func<long?> _readBytes;
     private long _bufferBaseBytes;
     private long _bufferBaseMs;
     private double _bufferedFraction;
+
+    // Stream cache (exact buffered ranges, network stall detection)
+    private StreamCacheProxy? _proxy;
+    private readonly StoryboardPreview? _preview; // seek-bar preview frames (owned by PlayerView)
+    private double _hoverFraction;
+    private List<(double Start, double End)> _cachedRanges = [];
+    private readonly List<Border> _rangeBars = [];
+
+    // Cached ranges are in bytes, the seek bar is in time, and videos don't
+    // have an even bitrate: dividing by the file size draws the ranges
+    // minutes away from the playhead. So the bar maps bytes to time through
+    // known (byte, time) pairs, both as 0-1 fractions, sorted by byte. After
+    // each seek, VLC's new request starts at the byte where the seek target
+    // is, so (that byte, seek time) is an exact pair (see TryAddTimeAnchor).
+    // In between, bytes are spread evenly over time.
+    private readonly List<(double Byte, double Time)> _timeAnchors = [];
+    private long? _anchorSeekMs;   // seek waiting for its request to show up
+    private int _anchorRequestId;  // proxy request id when that seek was made
+    private long? _anchorKeyframeMs; // earliest time VLC reported since that seek's request opened
+    private long _anchorOldMs;       // playback time just before the seek
+    // VLC restarts decoding at the keyframe before the seek target; no
+    // sensible encode puts keyframes further apart than this.
+    private const long MaxKeyframeGapMs = 15_000;
+    private long _lastDownloaded;
+    private DateTime _lastSpeedSample = DateTime.UtcNow;
+    private double _speedBps;
+    private DateTime _lastTimeAdvance = DateTime.UtcNow;
+    private long _lastSeenTime = -1;
+    private bool _netIndicatorShown;
+
+    // Network stall hold (see UpdateBuffered). While VLC is starved of data
+    // its clock keeps running, so when data returns every frame is "late"
+    // and its decoder drops reference frames to catch up - a couple of
+    // seconds of smeared, over-bright garbage until the next keyframe. So a
+    // real stall pauses playback, and once data flows again it seeks back to
+    // where the picture froze: a seek restarts decoding cleanly from a keyframe.
+    private static readonly TimeSpan StallResumeCushion = TimeSpan.FromSeconds(2);
+    private bool _stallHold;            // paused by us because of a stall (not by the user)
+    private long? _resyncAtMs;          // seek here before playing on after a stall
+    private DateTime? _dataFlowingSince;
+
+    // User's track choices, re-applied if the stream is reopened (PlayerView.Reconnect)
+    private int? _chosenAudio;
+    private int? _chosenSpu;
+    private readonly List<string> _externalSubtitles = [];
+    private bool _reapplyTracks;
+    private DispatcherTimer? _reapplyTimer;
 
     // Seek state
     private bool _scrubbing;
@@ -52,7 +100,11 @@ public partial class PlayerControlsWindow : Window
 
     // Volume state
     private bool _volumeDragging;
-    private int _volume = 100;
+    // Restored from the last session; saved back when the player closes.
+    private int _volume = Math.Clamp(AppSettings.Current.PlayerVolume, 0, 100);
+    // Tracked here rather than read from libvlc: MediaPlayer.Mute is unreliable
+    // until the audio output exists, and it is re-applied on every Playing.
+    private bool _muted = AppSettings.Current.PlayerMuted;
 
     // Set when this window closes. PlayerView disposes the native player right
     // after that, but WPF can still deliver events here afterwards (MouseLeave
@@ -79,7 +131,10 @@ public partial class PlayerControlsWindow : Window
     /// <param name="totalBytes">File size, for the buffered-range estimate (0 = unknown).</param>
     /// <param name="readBytes">Bytes the player has read from the stream so far.</param>
     /// <param name="startMs">Where playback starts (resume position).</param>
-    public PlayerControlsWindow(MediaPlayer mediaPlayer, string title, long totalBytes, Func<long?> readBytes, long startMs)
+    /// <param name="proxy">The local stream cache, if playback goes through one.</param>
+    /// <param name="preview">Seek-bar preview frames, if the server makes storyboards.</param>
+    public PlayerControlsWindow(MediaPlayer mediaPlayer, string title, long totalBytes, Func<long?> readBytes, long startMs,
+        StreamCacheProxy? proxy, StoryboardPreview? preview = null)
     {
         InitializeComponent();
         _mediaPlayer = mediaPlayer;
@@ -87,6 +142,10 @@ public partial class PlayerControlsWindow : Window
         _totalBytes = totalBytes;
         _readBytes = readBytes;
         _bufferBaseMs = startMs;
+        _proxy = proxy;
+        _preview = preview;
+        if (_preview is not null) _preview.Updated += OnPreviewUpdated;
+        if (startMs > 0) ExpectTimeAnchor(startMs); // resuming: the first real read is at startMs
 
         _bufferTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
         _bufferTimer.Tick += (_, _) => UpdateBuffered();
@@ -111,24 +170,27 @@ public partial class PlayerControlsWindow : Window
 
         Loaded += (_, _) =>
         {
-            SetVolume(_volume, showFlash: false);
+            ApplyVolume(); // not SetVolume: that would clear a restored mute
+            RenderVolume();
             BottomBar.Opacity = 0;
             SetBuffering(true, "Loading...");
             _hideTimer.Start();
             _bufferTimer.Start();
         };
-        Closing += (_, _) => _closed = true;
+        Closing += (_, _) => { _closed = true; SaveVolume(); };
         Closed += (_, _) => { _closed = true; UnsubscribeAll(); };
     }
 
     private void UnsubscribeAll()
     {
+        if (_preview is not null) _preview.Updated -= OnPreviewUpdated;
         // Unsubscribed before PlayerView.Cleanup() calls Stop()/Dispose() on
         // the same _mediaPlayer - a native callback landing mid-teardown and
         // trying to marshal onto a UI thread that is itself blocked inside
         // that teardown call is exactly how this used to hang on close.
         _hideTimer.Stop();
         _bufferTimer.Stop();
+        _reapplyTimer?.Stop();
         _mediaPlayer.TimeChanged -= OnTimeChanged;
         _mediaPlayer.LengthChanged -= OnLengthChanged;
         _mediaPlayer.Playing -= OnPlaying;
@@ -155,6 +217,44 @@ public partial class PlayerControlsWindow : Window
         ErrorText.Visibility = Visibility.Visible;
         ShowChrome();
     }
+
+    /// <summary>Shown while PlayerView reopens the stream after a playback error.</summary>
+    public void ShowReconnecting()
+    {
+        if (_closed) return;
+        ErrorText.Visibility = Visibility.Collapsed;
+        SetBuffering(true, "Reconnecting...");
+    }
+
+    /// <summary>Called right before PlayerView reopens the stream at <paramref name="ms"/>.</summary>
+    public void OnPlaybackRestarting(long ms)
+    {
+        if (_closed) return;
+        ErrorText.Visibility = Visibility.Collapsed;
+        _pendingSeekMs = ms;
+        _pendingSeekAt = DateTime.UtcNow.AddSeconds(10); // hold the bar while it reconnects
+        _bufferBaseMs = ms;
+        _bufferBaseBytes = 0; // new Media, fresh statistics
+        _bufferedFraction = 0;
+        _reapplyTracks = true;
+        _stallHold = false;
+        _resyncAtMs = null;
+        ExpectTimeAnchor(ms);
+    }
+
+    /// <summary>PlayerView fell back from the stream cache to direct streaming.</summary>
+    public void SetProxy(StreamCacheProxy? proxy)
+    {
+        _proxy = proxy;
+        _cachedRanges = [];
+        _timeAnchors.Clear();
+        _anchorSeekMs = null;
+        _netIndicatorShown = false;
+        RenderSeekBar(_displayFraction);
+    }
+
+    /// <summary>Subtitle files the user loaded, as file URIs.</summary>
+    public IReadOnlyList<string> ExternalSubtitles => _externalSubtitles.ToList();
 
     /// <summary>Handles a player keyboard shortcut. Returns true if the key was used.</summary>
     public bool HandleKey(Key key)
@@ -229,6 +329,18 @@ public partial class PlayerControlsWindow : Window
             return;
         }
 
+        if (_stallHold)
+        {
+            // Pressed while held for the network: becomes an ordinary pause
+            // by the user (no auto-resume). Already paused, or about to be.
+            _stallHold = false;
+            _mediaPlayer.SetPause(true);
+            PlayPauseIcon.Data = (Geometry)FindResource("IconPlay");
+            if (flash) Flash("IconPause");
+            ShowChrome();
+            return;
+        }
+
         if (_mediaPlayer.IsPlaying)
         {
             _mediaPlayer.SetPause(true);
@@ -238,6 +350,11 @@ public partial class PlayerControlsWindow : Window
         }
         else
         {
+            if (_resyncAtMs is long resync)
+            {
+                _resyncAtMs = null;
+                SeekTo(resync);
+            }
             _mediaPlayer.SetPause(false);
             PlayPauseIcon.Data = (Geometry)FindResource("IconPause");
             if (flash) Flash("IconPlay");
@@ -251,6 +368,7 @@ public partial class PlayerControlsWindow : Window
     {
         if (_closed) return;
         if (_mediaPlayer.Length <= 0) return;
+        _resyncAtMs = null; // the user's seek restarts decoding anyway
         SeekTo(CurrentTimeMs + deltaMs);
         Flash(null, deltaMs > 0 ? "+10s" : "−10s");
         ShowChrome();
@@ -260,6 +378,7 @@ public partial class PlayerControlsWindow : Window
     {
         if (_closed) return;
         if (_mediaPlayer.Length <= 0) return;
+        _resyncAtMs = null; // the user's seek restarts decoding anyway
         SeekTo((long)(fraction * _mediaPlayer.Length));
         ShowChrome();
     }
@@ -276,6 +395,7 @@ public partial class PlayerControlsWindow : Window
         _bufferBaseMs = ms;
         _bufferBaseBytes = _readBytes() ?? 0;
         _bufferedFraction = 0;
+        ExpectTimeAnchor(ms);
         _mediaPlayer.Time = ms;
         UpdateProgress(ms, length);
     }
@@ -307,6 +427,12 @@ public partial class PlayerControlsWindow : Window
 
     private void OnTimeChanged(object? sender, MediaPlayerTimeChangedEventArgs e) => OnUi(() =>
     {
+        NoteKeyframeTime(e.Time);
+        if (e.Time != _lastSeenTime)
+        {
+            _lastSeenTime = e.Time;
+            _lastTimeAdvance = DateTime.UtcNow;
+        }
         if (!_revealed)
         {
             UpdateProgress(e.Time, _mediaPlayer.Length); // bar already at the resume point when it fades in
@@ -333,6 +459,8 @@ public partial class PlayerControlsWindow : Window
         PlayPauseIcon.Data = (Geometry)FindResource("IconPause");
         SetBuffering(false);
         RestartHideTimer();
+        if (_reapplyTracks) ReapplyTracksWhenReady();
+        ApplyVolume(); // libvlc can drop volume/mute set before audio started
         // Safety net in case no TimeChanged arrives (unusual streams).
         if (!_revealed)
         {
@@ -341,6 +469,27 @@ public partial class PlayerControlsWindow : Window
             fallback.Start();
         }
     });
+
+    // After a reconnect: once the reopened stream's tracks are known, put
+    // back the audio/subtitle track and speed the user had picked.
+    private void ReapplyTracksWhenReady()
+    {
+        _reapplyTracks = false;
+        _reapplyTimer?.Stop();
+        var started = DateTime.UtcNow;
+        _reapplyTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
+        _reapplyTimer.Tick += (_, _) =>
+        {
+            if (_closed) { _reapplyTimer?.Stop(); return; }
+            var ready = _mediaPlayer.AudioTrackCount > 0 || _mediaPlayer.SpuCount > 0;
+            if (!ready && DateTime.UtcNow - started < TimeSpan.FromSeconds(6)) return;
+            _reapplyTimer?.Stop();
+            if (_chosenAudio is int audio) _mediaPlayer.SetAudioTrack(audio);
+            if (_chosenSpu is int spu) _mediaPlayer.SetSpu(spu);
+            if (Math.Abs(_rate - 1f) > 0.001f) _mediaPlayer.SetRate(_rate);
+        };
+        _reapplyTimer.Start();
+    }
 
     // Fades out the startup cover and fades in the bottom bar.
     private void Reveal()
@@ -356,6 +505,7 @@ public partial class PlayerControlsWindow : Window
 
     private void OnPaused(object? sender, EventArgs e) => OnUi(() =>
     {
+        if (_stallHold) return; // held for the network, not paused by the user
         PlayPauseIcon.Data = (Geometry)FindResource("IconPlay");
         ShowChrome();
     });
@@ -393,18 +543,208 @@ public partial class PlayerControlsWindow : Window
         _displayFraction = fraction;
         var width = SeekArea.ActualWidth;
         SeekFill.Width = fraction * width;
-        SeekBufferedFill.Width = Math.Max(_bufferedFraction, fraction) * width;
+        SeekBufferedFill.Width = _proxy is null ? Math.Max(_bufferedFraction, fraction) * width : 0;
+        RenderCachedRanges(width);
         Canvas.SetLeft(SeekThumb, fraction * width - SeekThumb.Width / 2);
     }
 
-    // libvlc doesn't expose which byte ranges are downloaded (unlike a
-    // browser's <video>.buffered), so this estimates it: bytes read since the
-    // last seek, as a share of the file size, added to where that seek
-    // landed. Assumes a roughly even bitrate across the file - close enough
-    // for a progress hint.
+    // ───── Byte → time mapping for the cached ranges ─────
+
+    /// <summary>A seek to <paramref name="ms"/> is starting; its request will give a time anchor.</summary>
+    private void ExpectTimeAnchor(long ms)
+    {
+        if (_proxy is null) return;
+        _anchorSeekMs = ms;
+        _anchorRequestId = _proxy.NewestRequest.Id;
+        _anchorKeyframeMs = null;
+        _anchorOldMs = _mediaPlayer.Time; // still the old position: called before the seek is applied
+    }
+
+    // VLC can't start decoding at the seek target itself, only at the
+    // keyframe before it, and that keyframe is where its new request starts.
+    // From there it decodes forward to the target, and the times it reports
+    // meanwhile start at the keyframe. The lowest time reported after the new
+    // request opened is therefore the keyframe's time, which is the right
+    // partner for the request's first byte (the seek target is up to a
+    // keyframe gap later).
+    private void NoteKeyframeTime(long ms)
+    {
+        if (_anchorSeekMs is not long seekMs || _proxy is null) return;
+        if (_proxy.NewestRequest.Id == _anchorRequestId) return; // seek not reading yet
+        if (ms > seekMs || ms < seekMs - MaxKeyframeGapMs) return;
+        // A report still from before the seek, delivered late (a +10 s skip
+        // puts the old position inside the window above).
+        if (Math.Abs(ms - _anchorOldMs) < 1500) return;
+        if (_anchorKeyframeMs is not long known || ms < known) _anchorKeyframeMs = ms;
+    }
+
+    // Once VLC is playing from the seek target, the newest request is the
+    // one it opened for that spot, so its first byte is where the keyframe
+    // before the target is. (Before that, VLC may still be reading the
+    // file's header or index.) A seek inside what VLC already holds makes no
+    // new request, and gives no anchor.
+    private void TryAddTimeAnchor()
+    {
+        if (_anchorSeekMs is not long seekMs || _proxy is null) return;
+        var lengthMs = _mediaPlayer.Length;
+        if (lengthMs <= 0 || _proxy.Length <= 0) return;
+        var (id, startByte) = _proxy.NewestRequest;
+        if (id == _anchorRequestId) return;
+        var time = _mediaPlayer.Time;
+        if (time < seekMs + 200) return; // not playing from there yet
+        _anchorSeekMs = null;
+        if (time > seekMs + 20_000) return; // too long ago to be sure which request it was
+
+        // The keyframe's time when VLC reported it, otherwise the seek target
+        // (off by at most one keyframe gap).
+        var anchorMs = _anchorKeyframeMs ?? seekMs;
+        AppLog.Write("stream.log",
+            $"seek bar anchor: seek to {seekMs / 1000.0:0.0}s, keyframe at " +
+            (_anchorKeyframeMs is long k ? $"{k / 1000.0:0.0}s" : "unknown (using seek time)") +
+            $", byte {startByte}");
+        var b = (double)startByte / _proxy.Length;
+        var t = (double)anchorMs / lengthMs;
+        // Sanity check: bitrate varies, but not by this much over a whole file.
+        if (t <= 0 || t >= 1 || b <= 0 || Math.Abs(b - t) > 0.15) return;
+        // Drop old anchors this one contradicts (and near-duplicates), keeping the map increasing.
+        _timeAnchors.RemoveAll(a => Math.Abs(a.Time - t) < 0.001 || (a.Time < t) != (a.Byte < b));
+        _timeAnchors.Add((b, t));
+        _timeAnchors.Sort((x, y) => x.Byte.CompareTo(y.Byte));
+    }
+
+    /// <summary>A byte position (0-1 of the file) as a position on the seek bar (0-1 of the duration).</summary>
+    private double ByteToTimeFraction(double b)
+    {
+        double prevByte = 0, prevTime = 0;
+        foreach (var (anchorByte, anchorTime) in _timeAnchors)
+        {
+            if (b <= anchorByte) return Lerp(prevByte, prevTime, anchorByte, anchorTime, b);
+            (prevByte, prevTime) = (anchorByte, anchorTime);
+        }
+        return Lerp(prevByte, prevTime, 1, 1, b);
+
+        static double Lerp(double b0, double t0, double b1, double t1, double b) =>
+            b1 <= b0 ? t1 : Math.Clamp(t0 + (b - b0) * (t1 - t0) / (b1 - b0), 0, 1);
+    }
+
+    // One bar per downloaded range. The ranges are exact bytes; where they
+    // are drawn comes from ByteToTimeFraction.
+    private void RenderCachedRanges(double width)
+    {
+        List<(double Start, double End)> ranges = _proxy is null ? [] : _cachedRanges;
+        while (_rangeBars.Count < ranges.Count)
+        {
+            // No fixed Height: the bar stretches to the track's height (4 px, 7 px on hover).
+            var bar = new Border { Background = SeekBufferedFill.Background, CornerRadius = new CornerRadius(2), HorizontalAlignment = HorizontalAlignment.Left };
+            _rangeBars.Add(bar);
+            SeekBufferedRanges.Children.Add(bar);
+        }
+        for (var i = 0; i < _rangeBars.Count; i++)
+        {
+            var bar = _rangeBars[i];
+            if (i >= ranges.Count) { bar.Visibility = Visibility.Collapsed; continue; }
+            var start = ByteToTimeFraction(ranges[i].Start);
+            var end = ByteToTimeFraction(ranges[i].End);
+            bar.Visibility = Visibility.Visible;
+            bar.Margin = new Thickness(start * width, 0, 0, 0);
+            bar.Width = Math.Max(1, (end - start) * width);
+        }
+    }
+
+    // Every 500 ms: buffered ranges for the seek bar, plus a "Buffering" /
+    // "Reconnecting" indicator when the video is stuck waiting for the network.
     private void UpdateBuffered()
     {
         if (_closed) return;
+        if (_proxy is null) { UpdateBufferedEstimate(); return; }
+
+        _cachedRanges = _proxy.GetCachedRanges();
+        TryAddTimeAnchor();
+        if (!_scrubbing) RenderSeekBar(_displayFraction);
+
+        var now = DateTime.UtcNow;
+        var downloaded = _proxy.BytesDownloaded;
+        var dt = (now - _lastSpeedSample).TotalSeconds;
+        if (dt > 0)
+        {
+            var instant = (downloaded - _lastDownloaded) / dt;
+            _speedBps = _speedBps <= 0 ? instant : _speedBps * 0.7 + instant * 0.3;
+        }
+        _lastDownloaded = downloaded;
+        _lastSpeedSample = now;
+
+        // VLC keeps ~1s decoded, so a short wait on the network is invisible;
+        // only report it once playback itself has actually stopped moving.
+        var state = _mediaPlayer.State;
+        var stuck = _revealed
+                    && state is VLCState.Playing or VLCState.Buffering
+                    && _proxy.CurrentStall is { TotalSeconds: > 1.5 }
+                    && now - _lastTimeAdvance > TimeSpan.FromSeconds(1);
+
+        if (stuck && !_stallHold)
+        {
+            // Playback has run dry: hold it (VLC applies the pause as soon
+            // as its blocked read returns) and remember where it froze.
+            _stallHold = true;
+            _resyncAtMs = _pendingSeekMs ?? _lastSeenTime;
+            _dataFlowingSince = null;
+            _mediaPlayer.SetPause(true);
+            AppLog.Write("stream.log", $"playback stalled at {_resyncAtMs} ms - holding until data flows again");
+        }
+        if (_stallHold)
+        {
+            // Resume once the stream has been delivering again for a moment,
+            // so there's a small cushion rather than another stall a second later.
+            if (_proxy.CurrentStall is null)
+            {
+                _dataFlowingSince ??= now;
+                if (now - _dataFlowingSince >= StallResumeCushion) ResumeAfterStall();
+            }
+            else
+            {
+                _dataFlowingSince = null;
+            }
+        }
+
+        if (stuck || _stallHold)
+        {
+            var text = _proxy.NetworkState == StreamNetworkState.Reconnecting
+                ? "Connection lost - reconnecting..."
+                : $"Buffering...  {FormatSpeed(_speedBps)}";
+            _netIndicatorShown = true;
+            SetBuffering(true, text);
+        }
+        else if (_netIndicatorShown)
+        {
+            _netIndicatorShown = false;
+            SetBuffering(false);
+        }
+    }
+
+    private void ResumeAfterStall()
+    {
+        _stallHold = false;
+        _lastTimeAdvance = DateTime.UtcNow; // the picture has been frozen on purpose; don't count that as a new stall
+        if (_resyncAtMs is long resync)
+        {
+            _resyncAtMs = null;
+            SeekTo(resync);
+        }
+        _mediaPlayer.SetPause(false);
+        PlayPauseIcon.Data = (Geometry)FindResource("IconPause");
+        AppLog.Write("stream.log", "data flowing again - resuming playback");
+    }
+
+    private static string FormatSpeed(double bytesPerSecond) =>
+        bytesPerSecond >= 1024 * 1024 ? $"{bytesPerSecond / (1024 * 1024):0.0} MB/s" : $"{bytesPerSecond / 1024:0} KB/s";
+
+    // Without the proxy, libvlc doesn't expose which byte ranges are
+    // downloaded (unlike a browser's <video>.buffered), so this estimates it:
+    // bytes read since the last seek, as a share of the file size, added to
+    // where that seek landed. Assumes a roughly even bitrate across the file
+    // - close enough for a progress hint.
+    private void UpdateBufferedEstimate()
+    {
         var length = _mediaPlayer.Length;
         if (length <= 0 || _totalBytes <= 0) return;
         if (_readBytes() is not long read) return;
@@ -488,11 +828,36 @@ public partial class PlayerControlsWindow : Window
         SeekHoverFill.Visibility = Visibility.Visible;
         SeekHoverFill.Width = x;
 
+        _hoverFraction = fraction;
         SeekTooltipText.Text = FormatTime((long)(fraction * length));
+        UpdateSeekPreview(fraction * length / 1000.0);
         SeekTooltip.Visibility = Visibility.Visible;
         SeekTooltip.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
         var tipWidth = SeekTooltip.DesiredSize.Width;
         Canvas.SetLeft(SeekTooltip, Math.Clamp(x - tipWidth / 2, 0, Math.Max(width - tipWidth, 0)));
+        // Grows upward: the card is taller once it has a preview frame.
+        Canvas.SetTop(SeekTooltip, -(SeekTooltip.DesiredSize.Height + 6));
+    }
+
+    // The storyboard frame for this time (docs/seek-preview-thumbnails.md).
+    // While its sheet is still downloading the previous frame stays up, so
+    // the card doesn't jump between sizes as the cursor moves.
+    private void UpdateSeekPreview(double seconds)
+    {
+        if (_preview is null) return;
+        var hasStoryboard = _preview.TileSize is not null;
+        SeekPreviewFrame.Visibility = hasStoryboard ? Visibility.Visible : Visibility.Collapsed;
+        if (hasStoryboard && _preview.TileAt(seconds) is { } tile) SeekPreviewImage.Source = tile;
+
+        var status = _preview.StatusText;
+        SeekPreviewStatus.Text = status ?? "";
+        SeekPreviewStatus.Visibility = status is null ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    // A sheet arrived or the storyboard became ready: refresh the card if it's up.
+    private void OnPreviewUpdated()
+    {
+        if (!_closed && SeekTooltip.Visibility == Visibility.Visible) ShowSeekHover(_hoverFraction);
     }
 
     private void OnSeekMouseEnter(object sender, MouseEventArgs e)
@@ -526,8 +891,8 @@ public partial class PlayerControlsWindow : Window
     {
         if (_closed) return;
         _volume = Math.Clamp(volume, 0, 100);
-        _mediaPlayer.Volume = _volume;
-        if (_mediaPlayer.Mute && _volume > 0) _mediaPlayer.Mute = false;
+        if (_muted && _volume > 0) _muted = false;
+        ApplyVolume();
         RenderVolume();
         if (showFlash) Flash(VolumeIconKey(), $"{_volume}%");
     }
@@ -535,17 +900,34 @@ public partial class PlayerControlsWindow : Window
     private void ToggleMute()
     {
         if (_closed) return;
-        _mediaPlayer.Mute = !_mediaPlayer.Mute;
+        _muted = !_muted;
+        ApplyVolume();
         RenderVolume();
         Flash(VolumeIconKey());
     }
 
+    private void ApplyVolume()
+    {
+        if (_closed) return;
+        _mediaPlayer.Volume = _volume;
+        _mediaPlayer.Mute = _muted;
+    }
+
+    private void SaveVolume()
+    {
+        var settings = AppSettings.Current;
+        if (settings.PlayerVolume == _volume && settings.PlayerMuted == _muted) return;
+        settings.PlayerVolume = _volume;
+        settings.PlayerMuted = _muted;
+        settings.Save();
+    }
+
     private string VolumeIconKey() =>
-        _mediaPlayer.Mute || _volume == 0 ? "IconVolumeOff" : _volume < 50 ? "IconVolumeLow" : "IconVolume";
+        _muted || _volume == 0 ? "IconVolumeOff" : _volume < 50 ? "IconVolumeLow" : "IconVolume";
 
     private void RenderVolume()
     {
-        var shown = _mediaPlayer.Mute ? 0 : _volume;
+        var shown = _muted ? 0 : _volume;
         VolumeFill.Width = shown / 100.0 * VolumeTrackWidth;
         Canvas.SetLeft(VolumeThumb, shown / 100.0 * VolumeTrackWidth - VolumeThumb.Width / 2);
         VolumeIcon.Data = (Geometry)FindResource(VolumeIconKey());
@@ -655,6 +1037,7 @@ public partial class PlayerControlsWindow : Window
             AudioOptions.Children.Add(MakeOption(track.Name ?? $"Track {id}", _mediaPlayer.AudioTrack == id, () =>
             {
                 _mediaPlayer.SetAudioTrack(id);
+                _chosenAudio = id;
                 BuildTracksPanel();
             }));
         }
@@ -665,6 +1048,7 @@ public partial class PlayerControlsWindow : Window
         SubtitleOptions.Children.Add(MakeOption("Off", _mediaPlayer.Spu == -1, () =>
         {
             _mediaPlayer.SetSpu(-1);
+            _chosenSpu = -1;
             BuildTracksPanel();
         }));
         foreach (var track in _mediaPlayer.SpuDescription)
@@ -674,6 +1058,7 @@ public partial class PlayerControlsWindow : Window
             SubtitleOptions.Children.Add(MakeOption(track.Name ?? $"Track {id}", _mediaPlayer.Spu == id, () =>
             {
                 _mediaPlayer.SetSpu(id);
+                _chosenSpu = id;
                 BuildTracksPanel();
             }));
         }
@@ -716,6 +1101,8 @@ public partial class PlayerControlsWindow : Window
 
         var uri = new Uri(dialog.FileName).AbsoluteUri;
         _mediaPlayer.AddSlave(MediaSlaveType.Subtitle, uri, true);
+        _externalSubtitles.Add(uri);
+        _chosenSpu = null; // its track id isn't known yet - leave the selection to libvlc
         // The added slave takes a moment to register as a selectable track.
         Dispatcher.InvokeAsync(async () =>
         {
@@ -817,12 +1204,11 @@ public partial class PlayerControlsWindow : Window
         BufferingPanel.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
         if (visible)
         {
-            SpinnerRotate.BeginAnimation(RotateTransform.AngleProperty,
-                new DoubleAnimation(0, 360, TimeSpan.FromSeconds(0.9)) { RepeatBehavior = RepeatBehavior.Forever });
+            SpinnerAnimation.Start(SpinnerRotate); // in phase with PlayerLoadingView's spinner
         }
         else
         {
-            SpinnerRotate.BeginAnimation(RotateTransform.AngleProperty, null);
+            SpinnerAnimation.Stop(SpinnerRotate);
         }
     }
 

@@ -25,19 +25,31 @@ public partial class PlayerView : UserControl
     // makes the audio decoder lag the video on resume/seek, so VLC drops
     // and flushes audio (an audible cut right after un-pausing) and pausing
     // takes effect late. Read-ahead of the actual download is handled
-    // separately, below the decoders, by VLC's 16 MB "prefetch" stream
-    // filter - that's what keeps playback smooth and what the buffered bar
+    // separately, below the decoders, by StreamCacheProxy (up to 512 MB on
+    // disk) - that's what keeps playback smooth and what the buffered bar
     // shows.
     private const int NetworkCachingMs = 1_000;
+
+    // If VLC itself reports an error (rare with the proxy, which retries
+    // network failures underneath it), the media is reopened at the last
+    // position this many times before the error is shown.
+    private const int MaxReconnects = 3;
 
     private readonly FileItem _file;
     private readonly long _startMs;
     private readonly string _title;
-    private readonly WatchProgressStore _progressStore;
-    private readonly LibVLC _libVlc;
+    private readonly ProgressSync _progressSync;
+    private long _lastSavedMs = -1;    // position at the last progress save, to spot seeks
+    private readonly LibVLC _libVlc; // shared (PlayerEngine) - not disposed here
+    private readonly Func<string> _originUrl; // builds it with the current login token
+    private StreamCacheProxy? _proxy;
+    private readonly StoryboardPreview? _preview; // seek-bar preview frames; owned here
     private readonly MediaPlayer _mediaPlayer;
-    private readonly Media _media;
+    private Media _media;
     private readonly DispatcherTimer _progressTimer;
+    private long _lastTimeMs;          // last position reported by libvlc (written on its thread)
+    private long _restartedAtMs;
+    private int _reconnects;
     private PlayerControlsWindow? _controls;
     private Window? _host;
     private string? _pendingError;
@@ -53,25 +65,33 @@ public partial class PlayerView : UserControl
 
     public event Action? CloseRequested;
 
-    public PlayerView(FileItem file, string title, string streamUrl, long startMs, WatchProgressStore progressStore)
+    /// <summary>
+    /// Raised once the controls overlay (with its "Loading..." startup cover)
+    /// has drawn its first frame. From then on the cover hides everything
+    /// underneath, so whatever was shown while opening can be removed
+    /// without a blank frame in between.
+    /// </summary>
+    public event Action? Ready;
+
+    /// <param name="libVlc">The shared engine from <see cref="PlayerEngine"/>.</param>
+    /// <param name="originUrl">Builds the server stream URL (used directly if there's no proxy).
+    /// Built fresh each time, so a reconnect uses the current login token.</param>
+    /// <param name="proxy">Local caching proxy, owned (and disposed) by this view from now on.</param>
+    public PlayerView(FileItem file, string title, LibVLC libVlc, Func<string> originUrl, StreamCacheProxy? proxy,
+        long startMs, ProgressSync progressSync, StoryboardPreview? preview = null)
     {
         InitializeComponent();
+        _preview = preview;
         _file = file;
         _startMs = startMs;
         _title = title;
-        _progressStore = progressStore;
+        _progressSync = progressSync;
+        _libVlc = libVlc;
+        _originUrl = originUrl;
+        _proxy = proxy;
+        _lastTimeMs = startMs;
+        _restartedAtMs = startMs;
 
-        // --avcodec-hw=none: software decoding only. Hardware-accelerated
-        // video decode/render is the most common source of a silent native
-        // crash (unrecoverable - can't be caught by any .NET try/catch) in
-        // LibVLC-based players; this trades some CPU usage for reliability.
-        // Set both globally and per-media, belt and suspenders.
-        // --aout=directsound: measured on these files, Windows' default WASAPI
-        // output starts ~0.5s late on a fresh player, so VLC drops and
-        // flushes the first half-second of audio right after a (resumed)
-        // start - an audible/visible lurch. DirectSound starts in time.
-        _libVlc = new LibVLC(enableDebugLogs: false, "--avcodec-hw=none", "--no-video-title-show", "--aout=directsound");
-        _libVlc.Log += OnVlcLog;
         _mediaPlayer = new MediaPlayer(_libVlc)
         {
             // The overlay window handles all input; don't let the native
@@ -79,21 +99,18 @@ public partial class PlayerView : UserControl
             EnableMouseInput = false,
             EnableKeyInput = false,
         };
-        VlcVideoView.MediaPlayer = _mediaPlayer;
         _mediaPlayer.EncounteredError += OnEncounteredError;
         _mediaPlayer.EndReached += OnEndReached;
+        _mediaPlayer.TimeChanged += OnTimeChanged;
+        _mediaPlayer.Paused += OnPaused;
 
         // Kept alive (not disposed right after Play) so its read statistics
-        // can drive the buffered-range estimate on the seek bar.
-        _media = new Media(_libVlc, streamUrl, FromType.FromLocation);
-        _media.AddOption(":avcodec-hw=none");
-        _media.AddOption($":network-caching={NetworkCachingMs}");
-        if (startMs > 0)
-            _media.AddOption(":start-time=" + (startMs / 1000.0).ToString("0.###", CultureInfo.InvariantCulture));
-        _mediaPlayer.Play(_media);
+        // can drive the buffered-range estimate when there's no proxy.
+        // Played in OnLoaded, once the video surface's window exists.
+        _media = CreateMedia(startMs, []);
 
         _progressTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
-        _progressTimer.Tick += (_, _) => SaveProgress();
+        _progressTimer.Tick += (_, _) => SaveProgress(force: false);
 
         Loaded += OnLoaded;
         Unloaded += (_, _) => Cleanup();
@@ -106,11 +123,17 @@ public partial class PlayerView : UserControl
 
         _controls = new PlayerControlsWindow(
             _mediaPlayer, _title, _file.SizeBytes, ReadBytes,
-            _startMs) { Owner = _host };
+            _startMs, _proxy, _preview) { Owner = _host };
         _controls.FullscreenToggleRequested += ToggleFullscreen;
         _controls.ExitFullscreenRequested += () => { if (_isFullscreen) ToggleFullscreen(); };
         _controls.CloseRequested += () => CloseRequested?.Invoke();
+        _controls.ContentRendered += (_, _) => RaiseReady();
+        PositionControls(); // in place before it's first shown, not moved after
         _controls.Show();
+        // Safety net: never leave the opening screen up if no render is reported.
+        var readyFallback = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        readyFallback.Tick += (_, _) => { readyFallback.Stop(); RaiseReady(); };
+        readyFallback.Start();
 
         _host.LocationChanged += OnHostMoved;
         _host.SizeChanged += OnHostMoved;
@@ -125,6 +148,21 @@ public partial class PlayerView : UserControl
         PositionControls();
         _progressTimer.Start();
         if (_pendingError is not null) _controls.ShowError(_pendingError);
+
+        // The surface's native window exists once this view is loaded. Set it
+        // before Play, so libvlc never opens a video window of its own.
+        _mediaPlayer.Hwnd = VideoSurface.Handle;
+        _mediaPlayer.Play(_media);
+    }
+
+    private void RaiseReady()
+    {
+        var ready = Ready;
+        Ready = null; // once
+        if (ready is null || _cleanedUp) return;
+        // One more render pass so the overlay frame is really on screen
+        // before the screen beneath it is swapped.
+        Dispatcher.BeginInvoke(() => { if (!_cleanedUp) ready(); }, DispatcherPriority.Background);
     }
 
     private long? ReadBytes()
@@ -160,30 +198,96 @@ public partial class PlayerView : UserControl
 
     // ───────────────────────── Errors / end ─────────────────────────
 
-    // Warnings and errors only (debug level produced ~40 MB/day); AppLog
-    // redacts the login token from stream URLs and caps the file size.
-    private void OnVlcLog(object? sender, LogEventArgs e)
+    // Media for the current stream source (the proxy, or the server directly
+    // if there's none), starting at startMs. External subtitle files the
+    // user had loaded are re-attached.
+    private Media CreateMedia(long startMs, IReadOnlyList<string> externalSubtitles)
     {
-        if (e.Level < LogLevel.Warning) return;
-        AppLog.Write("vlc.log", $"[{e.Level}] {e.Module}: {e.Message}");
+        var media = new Media(_libVlc, _proxy?.Url ?? _originUrl(), FromType.FromLocation);
+        // Software decoding (see PlayerEngine); set per-media too, belt and suspenders.
+        media.AddOption(":avcodec-hw=none");
+        media.AddOption($":network-caching={NetworkCachingMs}");
+        if (startMs > 0)
+            media.AddOption(":start-time=" + (startMs / 1000.0).ToString("0.###", CultureInfo.InvariantCulture));
+        foreach (var uri in externalSubtitles)
+            media.AddSlave(MediaSlaveType.Subtitle, 4, uri);
+        return media;
     }
 
-    private void OnEncounteredError(object? sender, EventArgs e) => Dispatcher.BeginInvoke(() =>
+    // libvlc thread.
+    private void OnTimeChanged(object? sender, MediaPlayerTimeChangedEventArgs e)
     {
+        if (e.Time <= 0) return;
+        Interlocked.Exchange(ref _lastTimeMs, e.Time);
+        // Playing fine for a while since the last reconnect: reset the budget.
+        if (e.Time > Interlocked.Read(ref _restartedAtMs) + 15_000) Interlocked.Exchange(ref _reconnects, 0);
+    }
+
+    private void OnEncounteredError(object? sender, EventArgs e) => Dispatcher.BeginInvoke(async () =>
+    {
+        if (_cleanedUp) return;
+        if (_reconnects < MaxReconnects)
+        {
+            var attempt = Interlocked.Increment(ref _reconnects);
+            AppLog.Write("stream.log", $"player error, reconnecting (attempt {attempt}/{MaxReconnects})");
+            _controls?.ShowReconnecting();
+            await Task.Delay(TimeSpan.FromSeconds(attempt));
+            if (!_cleanedUp) Reconnect();
+            return;
+        }
+
         const string message = "Can't play this file. The codec may not be supported, or the server is unreachable.";
         if (_controls is null) _pendingError = message;
         else _controls.ShowError(message);
     });
 
-    private void OnEndReached(object? sender, EventArgs e) => Dispatcher.BeginInvoke(() =>
+    // Reopens the stream at the last known position, keeping the user's
+    // audio/subtitle choices. If the proxy has given up (e.g. the server
+    // refused it), switches to streaming the server URL directly.
+    private void Reconnect()
     {
-        _ended = true;
-        _progressStore.Remove(_file.Id);
+        if (_proxy is { IsFailed: true })
+        {
+            AppLog.Write("stream.log", "stream cache failed, switching to direct streaming");
+            _proxy.Dispose();
+            _proxy = null;
+            _controls?.SetProxy(null);
+        }
+
+        var resumeAt = Interlocked.Read(ref _lastTimeMs);
+        Interlocked.Exchange(ref _restartedAtMs, resumeAt);
+        var subtitles = _controls?.ExternalSubtitles ?? [];
+        _controls?.OnPlaybackRestarting(resumeAt);
+
+        var old = _media;
+        _media = CreateMedia(resumeAt, subtitles);
+        _mediaPlayer.Play(_media);
+        old.Dispose();
+    }
+
+    private void OnEndReached(object? sender, EventArgs e)
+    {
+        var length = _mediaPlayer.Length;
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (_ended || _cleanedUp) return;
+            _ended = true;
+            _progressSync.MarkFinished(_file.Id, length);
+        });
+    }
+
+    // Saved straight away, so another PC sees where it was paused.
+    private void OnPaused(object? sender, EventArgs e) => Dispatcher.BeginInvoke(() =>
+    {
+        if (!_cleanedUp) SaveProgress(force: true);
     });
 
     // ───────────────────────── Watch progress ─────────────────────────
+    // Reported every few seconds; ProgressSync applies it locally at once and
+    // sends it to the server at most every ~15s, or straight away when
+    // forced (pause, seek, close).
 
-    private void SaveProgress()
+    private void SaveProgress(bool force)
     {
         if (_ended) return;
         var length = _mediaPlayer.Length;
@@ -192,7 +296,10 @@ public partial class PlayerView : UserControl
         // Under 30s isn't worth a Continue Watching entry - and must not
         // overwrite an older resume point after "Play from beginning".
         if (time < 30_000) return;
-        _progressStore.Update(_file.Id, time, length);
+        // A jump much bigger than one timer tick of playback is a seek.
+        var seeked = _lastSavedMs >= 0 && Math.Abs(time - _lastSavedMs) > _progressTimer.Interval.TotalMilliseconds + 10_000;
+        _lastSavedMs = time;
+        _progressSync.ReportPosition(_file.Id, time, length, force || seeked);
     }
 
     // ───────────────────────── Fullscreen ─────────────────────────
@@ -334,7 +441,7 @@ public partial class PlayerView : UserControl
         if (_cleanedUp) return;
         _cleanedUp = true;
 
-        SaveProgress();
+        SaveProgress(force: true);
         _progressTimer.Stop();
         if (_isFullscreen) ToggleFullscreen();
 
@@ -356,12 +463,17 @@ public partial class PlayerView : UserControl
         _controls = null;
         _mediaPlayer.EncounteredError -= OnEncounteredError;
         _mediaPlayer.EndReached -= OnEndReached;
+        _mediaPlayer.TimeChanged -= OnTimeChanged;
+        _mediaPlayer.Paused -= OnPaused;
         _mediaPlayer.Stop();
-        VlcVideoView.MediaPlayer = null;
+        _mediaPlayer.Hwnd = IntPtr.Zero;
         _mediaPlayer.Dispose();
+        VideoSurface.Dispose();
         _media.Dispose();
-        _libVlc.Log -= OnVlcLog;
-        _libVlc.Dispose();
+        // Stopped first, so VLC isn't mid-read when the local server goes away.
+        _proxy?.Dispose();
+        _proxy = null;
+        _preview?.Dispose();
     }
 
     // ───────────────────────── Win32 ─────────────────────────

@@ -11,24 +11,49 @@ public class FileCard : INotifyPropertyChanged
     private MediaInfo? _info;
     private ImageSource? _thumbnail;
     private WatchProgress? _progress;
+    private bool _isSelected;
 
     public FileCard(FileItem file)
     {
         File = file;
         var parsed = TitleParser.Parse(file.OriginalName);
-        Title = parsed.Title;
-        Year = parsed.Year;
         Quality = parsed.Quality;
         FilenameLanguages = parsed.Languages;
+        _parsedTitle = parsed.Title;
+        _parsedYear = parsed.Year;
     }
 
-    public FileItem File { get; }
-    public string Title { get; }
-    public int? Year { get; }
+    private readonly string _parsedTitle;
+    private readonly int? _parsedYear;
+
+    public FileItem File { get; private set; }
+
+    /// <summary>A name the user chose (rename) is shown as typed; otherwise the title parsed from the file name.</summary>
+    public string Title => File.HasDisplayName ? File.DisplayName!.Trim() : _parsedTitle;
+    public int? Year => File.HasDisplayName ? null : _parsedYear;
     public string? Quality { get; }
     public IReadOnlyList<string> FilenameLanguages { get; }
 
     public string DisplayTitle => Year is int y ? $"{Title} ({y})" : Title;
+
+    /// <summary>Takes the server's updated copy of the file (e.g. after a rename).</summary>
+    public void UpdateFile(FileItem file)
+    {
+        File = file;
+        RaiseAll();
+    }
+
+    /// <summary>Ticked in multi-select.</summary>
+    public bool IsSelected
+    {
+        get => _isSelected;
+        set
+        {
+            if (_isSelected == value) return;
+            _isSelected = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsSelected)));
+        }
+    }
     public bool IsPlayable => File.IsVideo || File.IsAudio;
 
     public MediaInfo? Info
@@ -43,10 +68,28 @@ public class FileCard : INotifyPropertyChanged
         set { _thumbnail = value; RaiseAll(); }
     }
 
-    public WatchProgress? Progress
+    public WatchProgress? Progress => _progress;
+
+    /// <summary>Marked as watched, or played past 95% (on any PC).</summary>
+    public bool IsWatched { get; private set; }
+
+    /// <summary>In "My List".</summary>
+    public bool IsFavorite { get; private set; }
+
+    /// <summary>Takes the file's watch state (resume point, watched, favourite).</summary>
+    public void ApplyState(FileState? state)
     {
-        get => _progress;
-        set { _progress = value; RaiseAll(); }
+        _progress = state is { PositionMs: > 0 }
+            ? new WatchProgress
+            {
+                PositionMs = state.PositionMs,
+                DurationMs = state.DurationMs,
+                UpdatedAt = state.LastWatchedAt ?? state.ProgressUpdatedAt ?? DateTime.MinValue,
+            }
+            : null;
+        IsWatched = state?.Watched == true;
+        IsFavorite = state?.Favorite == true;
+        RaiseAll();
     }
 
     public bool HasThumbnail => _thumbnail is not null;
@@ -87,6 +130,29 @@ public class FileCard : INotifyPropertyChanged
         var ts = TimeSpan.FromMilliseconds(Math.Max(ms, 0));
         return ts.TotalHours >= 1 ? ts.ToString(@"h\:mm\:ss") : ts.ToString(@"m\:ss");
     }
+
+    // ───── Seek-bar previews (docs/seek-preview-thumbnails.md) ─────
+
+    /// <summary>Poster badge while the server makes this video's storyboard; null otherwise.</summary>
+    public string? StoryboardBadge => File.StoryboardStatus switch
+    {
+        "processing" => $"Previews {File.StoryboardProgress}%",
+        "queued" => "Previews queued",
+        _ => null,
+    };
+    public bool HasStoryboardBadge => StoryboardBadge is not null;
+
+    /// <summary>The Details row: what state this video's previews are in.</summary>
+    public string StoryboardLabel => File.StoryboardStatus switch
+    {
+        "ready" => "Ready",
+        "processing" => $"Generating… {File.StoryboardProgress}%",
+        "queued" => "Queued",
+        "failed" => string.IsNullOrWhiteSpace(File.StoryboardError) ? "Failed" : $"Failed: {File.StoryboardError}",
+        _ => "None",
+    };
+
+    public void NotifyStoryboardChanged() => RaiseAll();
 
     public event PropertyChangedEventHandler? PropertyChanged;
     private void RaiseAll() => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(string.Empty));
