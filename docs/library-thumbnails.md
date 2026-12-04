@@ -1,6 +1,6 @@
 # Library thumbnails and media info, made on the server
 
-**Status:** planned 2026-12-04, not started
+**Status:** implemented 2026-12-05 (backend, Windows app, web frontend); not yet deployed (see §12)
 **Touches:** `link-cloud/backend` (branch `r2-cloud`), `link-cloud/frontend`
 and `LinkCloudPlayer`
 **Not in scope:** seek-bar previews ("storyboards", see
@@ -226,12 +226,11 @@ job fail, and the retry (`attempts: 2`) reads it from R2.
 
 | Route | Does |
 |---|---|
-| `GET /api/files/:id/thumbnail` | The JPEG. Local: streamed with `Cache-Control: private, max-age=31536000, immutable`. R2: `302` to a signed URL (10 min). `404` when there isn't one. Clients add `?v=<thumb_generated_at>` so a regenerated thumbnail gets a new URL. |
-| `POST /api/files/:id/media-info` | Regenerate (thumbnail + info). Body `{ force?: true }`. `409` if already queued/processing. Rate-limited by a new `mediaInfoLimiter`. |
+| `GET /api/files/:id/thumbnail` | The JPEG, from disk or passed through from R2 (like storyboard sheets, so login checks and cache headers are the same wherever it lives). With `?v=<thumb_generated_at>`: `Cache-Control: private, max-age=31536000, immutable`; without: 5 min. `404` when there isn't one. Works for trashed files too (the Trash view shows them). |
+| `POST /api/files/:id/media-info` | Regenerate (thumbnail + info). `409` if already queued/processing. Rate-limited by `mediaInfoLimiter` (60 per 10 min). |
+| `GET /api/files/media-info/active[?ids=]` | This user's queued/processing files plus the listed ids, with `media_status, media_error, media_info, duration_ms, thumb_generated_at`. The Windows app polls it (§5.4). |
 
-Like the stream endpoint, the thumbnail route also accepts `?token=` /
-cookie auth (`requireAuthQueryOrCookie`), so a plain `<img src>` works in the
-web app.
+The web app's `<img src>` sends the login cookie, so plain `requireAuth` is enough.
 
 ### 4.6 Cleanup
 
@@ -292,13 +291,13 @@ web app.
 
 The app needs to see `queued/processing → ready` without a manual refresh:
 
-- Extend the existing `StoryboardService` 3 s poll, or the shared
-  `GET /api/files/storyboards/active`, to include `media_status` changes, or
-  add `GET /api/files/media-info/active?ids=` with the same shape. **Pick
-  whichever is less code when building.** A combined
-  "active background work" endpoint is preferred.
-- On `ready`, `LibraryStore` updates the card's `FileItem`, and the card asks
-  `ThumbnailCache` for the image.
+- **Built as its own endpoint**, `GET /api/files/media-info/active?ids=`,
+  polled by `Services/MediaInfoSync.cs` every 4 s while any card is
+  queued/processing (the storyboard endpoint's shape is left alone).
+- On `ready`, `LibraryStore.ApplyMediaInfo` updates the card's `FileItem`, and
+  the card asks `ThumbnailCache` for the image.
+- The card ⋯ menu has **Refresh thumbnail** (video) / **Read file details
+  again** (audio), which calls `POST …/media-info`.
 
 ---
 
@@ -383,3 +382,42 @@ Not built now, but the design leaves room:
 | Windows app cache, model, store changes (net after deleting `MediaInfoService`) | ~150 added, ~350 removed |
 | Web frontend | ~60 lines |
 | Server setup | Nothing new: ffmpeg/ffprobe are already there for storyboards; `npm run db:migrate` + restart API and worker |
+
+## 12. Implementation notes and deploying
+
+**Where the code is**
+
+| Part | Files |
+|---|---|
+| Backend (`r2-cloud`) | `db/migrations/008_media_info.sql`, `schema.sql`, `queues/mediaInfoQueue.js`, `services/mediaInfoService.js`, `services/mediaInfoEvents.js`, `workers/mediaInfoWorker.js` (started from `downloadWorker.js`), `controllers/mediaInfoController.js`, `routes/files.js`, `mediaInfoLimiter` in `middleware/rateLimit.js`, new columns in `fileController.js` `PUBLIC_COLUMNS`, triggers in `downloadService.js` / `hls/hlsDownloadService.js` / `uploadService.js`, purge cleanup in `trashService.js`, SSE `media-info` frames in `jobController.js`, `storage.thumbnailPath()` / `isMediaFile()` helpers |
+| Windows app | `Models/MediaInfo.cs` (server DTO, `MediaStatusItem`, `CodecNames`), `FileItem.cs` (new fields), `FileCard.cs`, `Services/ThumbnailCache.cs`, `Services/MediaInfoSync.cs`, `LibraryStore` (`ApplyMediaInfo`, `RegenerateMediaInfoAsync`), `ApiClient` (three calls), `MainWindow`, `DetailsPanel`, card menu in `LibraryView.Actions.cs`. **`Services/MediaInfoService.cs` deleted.** |
+| Web frontend | `api/client.js` (`thumbnailUrl`), `hooks/useJobStream.js`, `pages/Dashboard.jsx`, `components/FileList.jsx` (`Thumbnail`, duration + resolution), `App.css` |
+
+**Differences from the plan above**
+- Thumbnails stored on R2 are **passed through the API**, not redirected
+  (§4.5), matching storyboard sheets.
+- Thumbnails made while the video was local stay local when the file later
+  moves to R2 (§4.6's optional copy was not built). They're tiny, and the
+  endpoint serves either.
+- Inputs are opened with `-protocol_whitelist` (`file` for local files,
+  `https,tls,tcp` for R2), so a crafted file (e.g. a playlist renamed to
+  `.mkv`) can't make FFmpeg open other URLs or local files.
+- Cover art in audio files is ignored; audio files get media info only.
+
+**Tested locally:** the job against a 20 s 10-bit H.264 MKV (non-square
+pixels, Hindi audio track, black first 3 s) with FFmpeg 9.1: display size
+768×576 read correctly, the 10% frame was detected as dark and the 30% frame
+used, 640×480 JPEG (28 KB), 1.5 s total. An MP3 with cover art: duration and
+codec read, no thumbnail. Windows app and web frontend build cleanly. **Not
+yet run against real MySQL, Redis or R2.**
+
+**Deploy steps (server)**
+1. Pull the backend and frontend changes.
+2. `npm run db:migrate` (applies `008_media_info.sql`).
+3. Restart **both** the API and the worker (PM2). The worker log shows
+   `Media info: queued N existing file(s) for thumbnails (backfill)` and then
+   one line per file.
+4. Build and deploy the frontend.
+5. Let the backfill finish, then release the new Windows app. (It shows
+   placeholders for files the server hasn't reached yet; they fill in on
+   their own.)

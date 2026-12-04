@@ -11,24 +11,27 @@ namespace LinkCloudPlayer.Services;
 /// Watch state (resume points, watched, favourite) comes from the server via
 /// <see cref="ProgressSync"/>.
 ///
-/// Must be used from the UI thread (MediaInfoService already raises
-/// InfoReady there).
+/// Thumbnails and media info come from the server (docs/library-thumbnails.md):
+/// <see cref="ThumbnailCache"/> loads the images, <see cref="MediaInfoSync"/>
+/// reports files the server is still working on.
+///
+/// Must be used from the UI thread.
 /// Later phases add lists here.
 /// </summary>
 public sealed class LibraryStore : IDisposable
 {
     private readonly ApiClient _api;
-    private readonly MediaInfoService _mediaInfo;
+    private readonly ThumbnailCache _thumbnails;
     private readonly ProgressSync _sync;
     private readonly Dictionary<int, FileCard> _byId = [];
     private bool _importTried;
 
-    public LibraryStore(ApiClient api, MediaInfoService mediaInfo, ProgressSync sync)
+    public LibraryStore(ApiClient api, ThumbnailCache thumbnails, ProgressSync sync)
     {
         _api = api;
-        _mediaInfo = mediaInfo;
+        _thumbnails = thumbnails;
         _sync = sync;
-        _mediaInfo.InfoReady += OnInfoReady;
+        _thumbnails.ThumbnailLoaded += OnThumbnailLoaded;
         _sync.StateChanged += OnStateChanged;
     }
 
@@ -40,7 +43,7 @@ public sealed class LibraryStore : IDisposable
     /// <summary>The set of files, or what's known about them, changed (reload, progress, removal).</summary>
     public event Action? Changed;
 
-    /// <summary>One card's media info (thumbnail, duration, languages) arrived.</summary>
+    /// <summary>One card's thumbnail or media info (duration, languages) arrived.</summary>
     public event Action<FileCard>? CardUpdated;
 
     public FileCard? Find(int fileId) => _byId.GetValueOrDefault(fileId);
@@ -147,7 +150,17 @@ public sealed class LibraryStore : IDisposable
     public System.Windows.Media.ImageSource? ThumbnailFor(FileItem file) =>
         _byId.TryGetValue(file.Id, out var card) && card.Thumbnail is not null
             ? card.Thumbnail
-            : MediaInfoService.LoadImage(_mediaInfo.GetCached(file)?.ThumbnailPath);
+            : _thumbnails.TryGet(file);
+
+    /// <summary>"Refresh thumbnail": the server reads the file and makes its thumbnail again.</summary>
+    public async Task RegenerateMediaInfoAsync(FileCard card)
+    {
+        var file = await _api.RegenerateMediaInfoAsync(card.File.Id);
+        card.File.MediaStatus = file.MediaStatus;
+        card.File.MediaError = file.MediaError;
+        card.NotifyMediaChanged();
+        CardUpdated?.Invoke(card); // MediaInfoSync starts following it
+    }
 
     // ───────── Rename / Trash (Phase 1) ─────────
 
@@ -237,16 +250,28 @@ public sealed class LibraryStore : IDisposable
     {
         var card = new FileCard(file);
         card.ApplyState(_sync.Get(file.Id));
-        var info = _mediaInfo.GetCached(file);
-        if (info is not null) ApplyInfo(card, info);
-        if (card.IsPlayable && MediaInfoService.NeedsGeneration(info)) _mediaInfo.Enqueue(file);
+        _thumbnails.Request(card);
         return card;
     }
 
-    private static void ApplyInfo(FileCard card, MediaInfo info)
+    /// <summary>A file's thumbnail / media info status changed (from <see cref="MediaInfoSync"/>).</summary>
+    public void ApplyMediaInfo(MediaStatusItem item)
     {
-        card.Info = info;
-        card.Thumbnail = MediaInfoService.LoadImage(info.ThumbnailPath);
+        if (!_byId.TryGetValue(item.Id, out var card)) return;
+        var file = card.File;
+        if (file.MediaStatus == item.Status && file.MediaError == item.Error
+            && file.ThumbGeneratedAt == item.ThumbGeneratedAt && (item.Status != "ready" || file.MediaInfo is not null)) return;
+        file.MediaStatus = item.Status;
+        file.MediaError = item.Error;
+        if (item.Status == "ready")
+        {
+            file.MediaInfo = item.Info;
+            file.DurationMs = item.DurationMs;
+            file.ThumbGeneratedAt = item.ThumbGeneratedAt;
+            _thumbnails.Request(card);
+        }
+        card.NotifyMediaChanged();
+        CardUpdated?.Invoke(card);
     }
 
     /// <summary>A file's seek-bar preview status changed (from <see cref="StoryboardService"/>).</summary>
@@ -263,16 +288,14 @@ public sealed class LibraryStore : IDisposable
         CardUpdated?.Invoke(card);
     }
 
-    private void OnInfoReady(int fileId, MediaInfo info)
+    private void OnThumbnailLoaded(FileCard card)
     {
-        if (!_byId.TryGetValue(fileId, out var card)) return;
-        ApplyInfo(card, info);
-        CardUpdated?.Invoke(card);
+        if (_byId.TryGetValue(card.File.Id, out var current) && ReferenceEquals(current, card)) CardUpdated?.Invoke(card);
     }
 
     public void Dispose()
     {
-        _mediaInfo.InfoReady -= OnInfoReady;
+        _thumbnails.ThumbnailLoaded -= OnThumbnailLoaded;
         _sync.StateChanged -= OnStateChanged;
     }
 }

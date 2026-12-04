@@ -8,7 +8,6 @@ namespace LinkCloudPlayer.Models;
 /// <summary>View model for one tile in the library.</summary>
 public class FileCard : INotifyPropertyChanged
 {
-    private MediaInfo? _info;
     private ImageSource? _thumbnail;
     private WatchProgress? _progress;
     private bool _isSelected;
@@ -56,11 +55,8 @@ public class FileCard : INotifyPropertyChanged
     }
     public bool IsPlayable => File.IsVideo || File.IsAudio;
 
-    public MediaInfo? Info
-    {
-        get => _info;
-        set { _info = value; RaiseAll(); }
-    }
+    /// <summary>Resolution, codecs and languages, read by the server (null until then).</summary>
+    public MediaInfo? Info => File.MediaInfo;
 
     public ImageSource? Thumbnail
     {
@@ -95,11 +91,11 @@ public class FileCard : INotifyPropertyChanged
     public bool HasThumbnail => _thumbnail is not null;
     public bool HasProgress => _progress?.IsResumable == true;
 
-    public long DurationMs => _info?.DurationMs > 0 ? _info.DurationMs : _progress?.DurationMs ?? 0;
+    public long DurationMs => File.DurationMs > 0 ? File.DurationMs.Value : _progress?.DurationMs ?? 0;
     public string? DurationLabel => DurationMs > 0 ? FormatDuration(DurationMs) : null;
 
     public IReadOnlyList<string> Languages =>
-        _info?.AudioLanguages is { Count: > 0 } langs ? langs : FilenameLanguages;
+        Info?.AudioLanguages is { Count: > 0 } langs ? langs : FilenameLanguages;
     public string LanguagesLabel => string.Join("  ·  ", Languages);
     public bool HasLanguages => Languages.Count > 0;
 
@@ -153,6 +149,9 @@ public class FileCard : INotifyPropertyChanged
     };
 
     public void NotifyStoryboardChanged() => RaiseAll();
+
+    /// <summary>The server's thumbnail / media info status changed.</summary>
+    public void NotifyMediaChanged() => RaiseAll();
 
     public event PropertyChangedEventHandler? PropertyChanged;
     private void RaiseAll() => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(string.Empty));

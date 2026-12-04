@@ -58,21 +58,26 @@ public partial class DetailsPanel : UserControl
         AddRow("Type", file.MimeType ?? "Unknown");
         if (card.DurationLabel is { } duration) AddRow("Duration", duration);
         if (info is { Width: > 0, Height: > 0 })
-            AddRow("Resolution", $"{info.Width} × {info.Height}{ResolutionName(info.Height)}");
-        if (info?.VideoCodec is { } vc) AddRow("Video", vc);
-        if (info?.AudioCodecs is { Count: > 0 } ac) AddRow("Audio", string.Join(", ", ac));
+            AddRow("Resolution", $"{info.Width} × {info.Height}{ResolutionName(info.Height!.Value)}");
+        if (info?.VideoCodecName is { } vc) AddRow("Video", vc);
+        if (info?.AudioCodecNames is { Count: > 0 } ac) AddRow("Audio", string.Join(", ", ac));
         if (card.HasLanguages) AddRow("Audio languages", string.Join(", ", card.Languages));
-        if (info?.SubtitleLanguages is { } subs) AddRow("Subtitles", subs.Count > 0 ? string.Join(", ", subs) : "None");
+        if (info is not null) AddRow("Subtitles", info.SubtitleLanguages is { Count: > 0 } subs ? string.Join(", ", subs) : "None");
         if (file.IsVideo) AddRow("Seek previews", card.StoryboardLabel);
         if (!string.IsNullOrWhiteSpace(file.SourceUrl)) AddRow("Source", file.SourceUrl, copyable: true);
 
-        var probing = card.IsPlayable && (info is null || info.Failed || info.VideoCodec is null && info.AudioCodecs is null);
-        ProbingText.Text = info is null
-            ? "Reading technical details… (this happens in the background)"
-            : info.Failed
+        // The server reads these once per file (docs/library-thumbnails.md).
+        string? note = !card.IsPlayable ? null : file.MediaStatus switch
+        {
+            "queued" or "processing" => "Reading technical details on the server…",
+            "failed" => string.IsNullOrWhiteSpace(file.MediaError)
                 ? "Technical details couldn't be read for this file."
-                : "Codec and subtitle details are read for new files; older files show what was read before.";
-        ProbingText.Visibility = probing ? Visibility.Visible : Visibility.Collapsed;
+                : $"Technical details couldn't be read: {file.MediaError}",
+            "ready" => null,
+            _ => info is null ? "Technical details haven't been read for this file yet." : null,
+        };
+        ProbingText.Text = note ?? "";
+        ProbingText.Visibility = note is null ? Visibility.Collapsed : Visibility.Visible;
     }
 
     private static string ResolutionName(int height) => height switch

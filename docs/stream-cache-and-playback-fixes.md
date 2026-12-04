@@ -191,6 +191,6 @@ Probe stores `_etag` and `_lastModified`; `EnsureSameFile` checks every run's re
 
 - `vlc.log` shows `failed to create audio output` / `module not functional` at every start (pre-existing, before all of this). Audio works; likely the first audio-output attempt failing and VLC falling back. Not investigated.
 - Read-ahead is byte-based (512 MB), not time-based: over an hour at 1 Mbps, ~80 s at 50 Mbps 4K.
-- No ABR: single progressive file; the proxy's only bandwidth competitor (`MediaInfoService`) is paused during playback.
+- No ABR: single progressive file. (The old bandwidth competitor, the client-side `MediaInfoService`, is gone: thumbnails now come from the server as small JPEGs, see `library-thumbnails.md`.)
 - If the proxy can't start (no Range support, server unreachable, <256 MB free disk), playback streams the origin URL directly (`MainWindow.StartProxyAsync` returns null); the buffered bar then uses an estimate (`UpdateBufferedEstimate`).
 - None of the proxy code has automated tests; verification so far is manual (logs above).

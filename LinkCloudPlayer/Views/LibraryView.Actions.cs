@@ -104,6 +104,7 @@ public partial class LibraryView
             onHeaderClick: () => _ = CopyShareLinkAsync(card, Days7, downloadLink: false));
         menu.Item(Glyphs.Download, "Download to PC", () => _ = DownloadAsync([card]));
         if (card.File.IsVideo) AddStoryboardItem(menu, card);
+        if (card.IsPlayable) AddMediaInfoItem(menu, card);
         menu.Separator();
         menu.Item(Glyphs.Info, "Details", () => ShowDetails(card));
         menu.Item(Glyphs.Rename, "Rename", () => _ = RenameAsync(card));
@@ -605,6 +606,30 @@ public partial class LibraryView
             default:
                 menu.Item(Glyphs.Storyboard, "Generate previews", () => _ = GenerateStoryboardAsync(card, force: false));
                 break;
+        }
+    }
+
+    // Library thumbnail + media info (docs/library-thumbnails.md): the server
+    // makes them automatically; this redoes them, e.g. after a failure.
+    private void AddMediaInfoItem(MenuBuilder menu, FileCard card)
+    {
+        if (card.File.MediaBusy)
+            menu.Item(Glyphs.Refresh, "Making thumbnail…", () => { }, enabled: false);
+        else
+            menu.Item(Glyphs.Refresh, card.File.IsVideo ? "Refresh thumbnail" : "Read file details again",
+                () => _ = RegenerateMediaInfoAsync(card));
+    }
+
+    private async Task RegenerateMediaInfoAsync(FileCard card)
+    {
+        try
+        {
+            await _store.RegenerateMediaInfoAsync(card);
+            _toasts.Show(card.File.IsVideo ? $"Making a new thumbnail for \"{card.DisplayTitle}\"" : "Reading the file again", Glyphs.Refresh);
+        }
+        catch (Exception ex)
+        {
+            ShowFailure("refresh the thumbnail", ex);
         }
     }
 

@@ -43,5 +43,6 @@ public static class Glyphs
     public const string Check = "";
     public const string Close = "";
     public const string ChevronRight = "";
+    public const string Refresh = ""; // library thumbnail: read the file again
     public const string Storyboard = ""; // Picture: seek-bar previews
 }

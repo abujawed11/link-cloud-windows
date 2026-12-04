@@ -148,6 +148,37 @@ public class ApiClient
         return await res.Content.ReadAsByteArrayAsync(ct);
     }
 
+    // ───────── Library thumbnails + media info (docs/library-thumbnails.md) ─────────
+
+    /// <summary>Files whose thumbnail/media info is queued or being made, plus <paramref name="ids"/> whatever their status.</summary>
+    public async Task<List<MediaStatusItem>> GetMediaInfoStatusAsync(IEnumerable<int> ids, CancellationToken ct = default)
+    {
+        var list = string.Join(",", ids.Take(200));
+        var res = await _http.GetAsync($"/api/files/media-info/active{(list.Length > 0 ? $"?ids={list}" : "")}", ct);
+        await EnsureSuccess(res);
+        return (await res.Content.ReadFromJsonAsync<MediaStatusEnvelope>(ct))?.Files ?? [];
+    }
+
+    /// <summary>Makes the thumbnail and media info again. Returns the updated file.</summary>
+    public async Task<FileItem> RegenerateMediaInfoAsync(int fileId)
+    {
+        var res = await _http.PostAsync($"/api/files/{fileId}/media-info", null);
+        await EnsureSuccess(res);
+        return (await res.Content.ReadFromJsonAsync<FileEnvelope>())?.File
+            ?? throw new ApiException("Empty response from server");
+    }
+
+    /// <summary>The thumbnail JPEG, or null when the file has none.</summary>
+    public async Task<byte[]?> GetThumbnailAsync(int fileId, DateTime generatedAt, CancellationToken ct = default)
+    {
+        // v names this exact version, so the server lets it be cached for good.
+        var v = generatedAt.ToUniversalTime().ToString("yyyyMMddTHHmmssZ");
+        var res = await _http.GetAsync($"/api/files/{fileId}/thumbnail?v={v}", ct);
+        if (res.StatusCode == HttpStatusCode.NotFound) return null;
+        await EnsureSuccess(res);
+        return await res.Content.ReadAsByteArrayAsync(ct);
+    }
+
     // ───────── Share links ─────────
 
     /// <param name="expiresInSeconds">How long the link works.</param>
@@ -326,6 +357,12 @@ public class ApiClient
     {
         [JsonPropertyName("files")]
         public List<StoryboardStatusItem> Files { get; set; } = [];
+    }
+
+    private class MediaStatusEnvelope
+    {
+        [JsonPropertyName("files")]
+        public List<MediaStatusItem> Files { get; set; } = [];
     }
 
     private class ErrorEnvelope

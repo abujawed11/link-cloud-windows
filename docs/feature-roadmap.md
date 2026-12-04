@@ -36,6 +36,7 @@ later, in the web app.
 | `PATCH /api/files/:id`, `DELETE /api/files/:id`, Trash, bulk | yes | DELETE now moves to the Trash; `?permanent=1` deletes for good. |
 | `POST /api/files/:id/share`, `/api/shares`, public `/api/s/:token` | yes | Scoped, expiring, revocable share links. |
 | `/api/files/:id/storyboard[/:n.jpg]`, `POST /api/files/:id/storyboard`, `/api/files/storyboards/{active,generate-missing}` | yes | Seek-bar previews: status, generate/retry/regenerate, manifest and sprite sheets. `GET /api/files` also returns `storyboard_status/progress/error`. See `seek-preview-thumbnails.md`. |
+| `/api/files/:id/thumbnail`, `POST /api/files/:id/media-info`, `/api/files/media-info/active` | yes | Library thumbnails and media info, made once per file by the server. `GET /api/files` also returns `media_status/media_error/media_info/duration_ms/thumb_generated_at`. See `library-thumbnails.md`. |
 | `/api/jobs/*` | no | Download-from-URL jobs, SSE progress events, `GET /api/jobs/usage`. |
 | `/api/uploads/*` | no | Resumable chunked uploads. |
 
@@ -265,7 +266,7 @@ Pieces in `LinkCloudPlayer` (✅ = built, ⏳ = later phase):
 | `Services/LocalCache.cs` | ⏳ Phase 5 (offline mode) | Last library snapshot per server and user (fast start, offline view). Phase 2 needed only the per-server/user folder for the offline queue, which `ProgressSync` creates itself, and the import marker is the renamed `progress.imported.json`. |
 | `Themes/Controls.xaml` | ✅ | Icon font, `IconButton` style, dark menu styles, panel buttons. |
 | `Views/Controls/` | ✅ `Glyphs`, `MenuBuilder`, `ToastHost`, `DialogHost`, `SidePanel` · ⏳ `Sidebar` (Phase 3) | Shared UI building blocks. |
-| `Views/Panels/DetailsPanel.xaml` | ✅ details + share links · ⏳ lists it belongs to | File details + technical info (via `MediaInfoService`) + share links with Revoke. |
+| `Views/Panels/DetailsPanel.xaml` | ✅ details + share links · ⏳ lists it belongs to | File details + technical info (read by the server, see `library-thumbnails.md`) + share links with Revoke. |
 | `Views/Panels/TrashPanel.xaml`, `Views/Panels/DownloadsPanel.xaml` | ✅ | Side panels for now; become sidebar pages in Phase 3. |
 | `Views/LibraryView.Actions.cs` | ✅ | Card menu, share links, download, delete/trash, rename, details, multi-select, shortcuts. |
 | `Views/ListView.xaml` | ⏳ Phase 4 | One playlist or collection. |

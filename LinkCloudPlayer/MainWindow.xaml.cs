@@ -17,7 +17,8 @@ public partial class MainWindow : Window
 {
     private ApiClient? _apiClient;
     private LibraryView? _library;
-    private MediaInfoService? _mediaInfo;
+    private ThumbnailCache? _thumbnails;
+    private MediaInfoSync? _mediaInfoSync;
     private LibraryStore? _store;
     private DownloadManager? _downloads;
     private ProgressSync? _sync;
@@ -31,10 +32,13 @@ public partial class MainWindow : Window
         Closed += (_, _) =>
         {
             _downloads?.CancelAll();
-            _mediaInfo?.Dispose();
+            _thumbnails?.Dispose();
+            _mediaInfoSync?.Dispose();
             _storyboards?.Dispose();
             _sync?.Dispose(); // anything not yet sent stays queued on disk for next time
         };
+        // Thumbnails now come from the server; drop the old per-PC cache.
+        ThumbnailCache.DeleteOldCache();
         ShowLogin();
     }
 
@@ -48,14 +52,16 @@ public partial class MainWindow : Window
     private void ShowLibrary(ApiClient apiClient, User user)
     {
         _apiClient = apiClient;
-        _mediaInfo?.Dispose();
-        _mediaInfo = new MediaInfoService(apiClient.BuildStreamUrl);
+        _thumbnails?.Dispose();
+        _thumbnails = new ThumbnailCache(apiClient);
+        _mediaInfoSync?.Dispose();
         _storyboards?.Dispose();
         _store?.Dispose();
         _sync?.Dispose();
         _sync = new ProgressSync(apiClient, user.Id, () => TryRenewSessionAsync(apiClient));
-        _store = new LibraryStore(apiClient, _mediaInfo, _sync);
+        _store = new LibraryStore(apiClient, _thumbnails, _sync);
         _storyboards = new StoryboardService(apiClient, _store);
+        _mediaInfoSync = new MediaInfoSync(apiClient, _store);
 
         _downloads?.CancelAll();
         _downloads = new DownloadManager(apiClient, () => TryRenewSessionAsync(apiClient));
@@ -73,8 +79,10 @@ public partial class MainWindow : Window
             _store = null;
             _sync?.Dispose();
             _sync = null;
-            _mediaInfo?.Dispose();
-            _mediaInfo = null;
+            _mediaInfoSync?.Dispose();
+            _mediaInfoSync = null;
+            _thumbnails?.Dispose();
+            _thumbnails = null;
             _library = null;
             ShowLogin();
         };
@@ -98,7 +106,6 @@ public partial class MainWindow : Window
         var sync = _sync;
         _openCts?.Cancel();
         var cts = _openCts = new CancellationTokenSource();
-        if (_mediaInfo is not null) _mediaInfo.Paused = true; // keep bandwidth for playback
 
         // The loading screen and, later, the player share one container, so
         // the player can be added (hidden) underneath before the loading
@@ -223,7 +230,6 @@ public partial class MainWindow : Window
     {
         RootContent.Content = _library;
         Title = "Link Cloud Player";
-        if (_mediaInfo is not null) _mediaInfo.Paused = false;
         _library?.OnReturnedFromPlayer();
     }
 

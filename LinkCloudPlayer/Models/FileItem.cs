@@ -53,6 +53,29 @@ public class FileItem
     [JsonPropertyName("storyboard_error")]
     public string? StoryboardError { get; set; }
 
+    // ───── Library thumbnail + media info (docs/library-thumbnails.md) ─────
+
+    /// <summary>"none" | "queued" | "processing" | "ready" | "failed". Older servers don't send it.</summary>
+    [JsonPropertyName("media_status")]
+    public string MediaStatus { get; set; } = "none";
+
+    /// <summary>Why reading the file failed (status "failed").</summary>
+    [JsonPropertyName("media_error")]
+    public string? MediaError { get; set; }
+
+    /// <summary>Resolution, codecs and languages, once the server has read them.</summary>
+    [JsonPropertyName("media_info")]
+    public MediaInfo? MediaInfo { get; set; }
+
+    [JsonPropertyName("duration_ms")]
+    public long? DurationMs { get; set; }
+
+    /// <summary>When the thumbnail was made; null = no thumbnail. Part of its cache key.</summary>
+    [JsonPropertyName("thumb_generated_at")]
+    public DateTime? ThumbGeneratedAt { get; set; }
+
+    public bool MediaBusy => MediaStatus is "queued" or "processing";
+
     public bool StoryboardReady => StoryboardStatus == "ready";
     public bool StoryboardBusy => StoryboardStatus is "queued" or "processing";
 
