@@ -211,14 +211,145 @@ public sealed class LibraryStore : IDisposable
         }
         else
         {
-            await _api.BulkAsync("restore", fileIds);
-            await RefreshAsync(); // simplest way to get the restored files' full rows
+            var restored = await _api.BulkAsync("restore", fileIds);
+            await UpsertAsync(restored); // fetches just those rows; raises Changed
             return;
         }
         Changed?.Invoke();
     }
 
-    private void RemoveCards(IEnumerable<FileCard> cards)
+    // ───────── Live updates (SSE_PLAN.md section 6.3) ─────────
+    // Applied in place, never by clearing the list, so scrolling, the
+    // selection and open menus are left alone.
+
+    private static readonly TimeSpan LiveBatchDelay = TimeSpan.FromMilliseconds(500);
+    private readonly Dictionary<int, LibraryEvent> _pendingUpserts = [];
+    private System.Windows.Threading.DispatcherTimer? _liveTimer;
+    private bool _flushing;
+    private bool _disposed;
+
+    /// <summary>New files from a download, HLS stream or upload arrived live (for the "Added" toast).</summary>
+    public event Action<IReadOnlyList<FileCard>>? FilesArrived;
+
+    /// <summary>
+    /// One <c>library</c> event from <see cref="LiveEvents"/>. Removals apply at
+    /// once (nothing to fetch); additions and renames are collected for
+    /// <see cref="LiveBatchDelay"/> and fetched together, so a bulk restore of
+    /// 50 files is one request. Ignored until the first full load.
+    /// </summary>
+    public void ApplyLiveEvent(LibraryEvent ev)
+    {
+        if (!IsLoaded || _disposed) return;
+        if (ev.Type == "removed")
+        {
+            Remove(ev.FileIds);
+            return;
+        }
+        if (ev.Type is not ("added" or "updated")) return;
+        foreach (var id in ev.FileIds)
+        {
+            // Keep the event that's worth a toast if the same id comes twice.
+            if (!_pendingUpserts.TryGetValue(id, out var had) || !had.IsNewFile) _pendingUpserts[id] = ev;
+        }
+        if (_liveTimer is null)
+        {
+            _liveTimer = new System.Windows.Threading.DispatcherTimer { Interval = LiveBatchDelay };
+            _liveTimer.Tick += async (_, _) =>
+            {
+                _liveTimer!.Stop();
+                await FlushUpsertsAsync();
+            };
+        }
+        _liveTimer.Stop(); // restart: wait for the burst to end
+        _liveTimer.Start();
+    }
+
+    private async Task FlushUpsertsAsync()
+    {
+        if (_flushing || _disposed || _pendingUpserts.Count == 0) return;
+        _flushing = true;
+        var batch = new Dictionary<int, LibraryEvent>(_pendingUpserts);
+        _pendingUpserts.Clear();
+        try
+        {
+            var arrived = await UpsertAsync(batch.Keys.ToList());
+            var toast = arrived.Where(c => batch.TryGetValue(c.File.Id, out var ev) && ev.IsNewFile).ToList();
+            if (toast.Count > 0) FilesArrived?.Invoke(toast);
+        }
+        catch (Exception ex)
+        {
+            // Offline or server busy: the next reconnect / Refresh catches up.
+            App.LogToFile("LibraryStore: live update", ex);
+        }
+        finally
+        {
+            _flushing = false;
+            // Events that came in while fetching.
+            if (_pendingUpserts.Count > 0 && !_disposed) _liveTimer?.Start();
+        }
+    }
+
+    /// <summary>
+    /// Fetches these files and adds or updates their cards; ids the server
+    /// doesn't return (deleted or trashed meanwhile) are removed. Returns the
+    /// cards that are new to the library.
+    /// </summary>
+    public async Task<List<FileCard>> UpsertAsync(IReadOnlyCollection<int> ids)
+    {
+        if (ids.Count == 0) return [];
+        var files = await _api.GetFilesAsync(ids, includeState: true);
+        if (_disposed) return [];
+        _sync.Load(files, replaceAll: false);
+
+        var added = new List<FileCard>();
+        foreach (var file in files)
+        {
+            var isNew = !_byId.ContainsKey(file.Id);
+            var card = Upsert(file);
+            if (isNew) added.Add(card);
+        }
+        var returned = files.Select(f => f.Id).ToHashSet();
+        RemoveCards(ids.Where(id => !returned.Contains(id)).Select(Find).OfType<FileCard>(), notify: false);
+        Changed?.Invoke();
+        return added;
+    }
+
+    /// <summary>Drops these files' cards. Ids it doesn't have are ignored.</summary>
+    public void Remove(IReadOnlyCollection<int> ids)
+    {
+        var cards = ids.Select(Find).OfType<FileCard>().ToList();
+        if (cards.Count > 0) RemoveCards(cards);
+    }
+
+    /// <summary>
+    /// Catch-up after the live stream was down: the whole list again, applied
+    /// in place (unlike <see cref="RefreshAsync"/>, which rebuilds it).
+    /// Throws on failure, leaving the list as it was.
+    /// </summary>
+    public async Task ReconcileAsync()
+    {
+        if (!IsLoaded) return;
+        var files = await _api.GetFilesAsync(includeState: true);
+        if (_disposed) return;
+        _sync.Load(files, replaceAll: true);
+        foreach (var file in files) Upsert(file);
+        var live = files.Select(f => f.Id).ToHashSet();
+        RemoveCards(Cards.Where(c => !live.Contains(c.File.Id)).ToList(), notify: false);
+        Changed?.Invoke();
+    }
+
+    // Adds a new card in newest-first position, or refreshes the existing one
+    // (row, watch state, thumbnail if it changed).
+    private FileCard Upsert(FileItem file)
+    {
+        if (!_byId.TryGetValue(file.Id, out var card)) return Insert(file);
+        card.UpdateFile(file);
+        card.ApplyState(_sync.Get(file.Id));
+        _thumbnails.Request(card);
+        return card;
+    }
+
+    private void RemoveCards(IEnumerable<FileCard> cards, bool notify = true)
     {
         foreach (var card in cards.ToList())
         {
@@ -226,7 +357,7 @@ public sealed class LibraryStore : IDisposable
             Cards.Remove(card);
             _byId.Remove(card.File.Id);
         }
-        Changed?.Invoke();
+        if (notify) Changed?.Invoke();
     }
 
     /// <summary>Adds (or replaces) one file, keeping newest-first order.</summary>
@@ -295,6 +426,9 @@ public sealed class LibraryStore : IDisposable
 
     public void Dispose()
     {
+        _disposed = true;
+        _liveTimer?.Stop();
+        _pendingUpserts.Clear();
         _thumbnails.ThumbnailLoaded -= OnThumbnailLoaded;
         _sync.StateChanged -= OnStateChanged;
     }

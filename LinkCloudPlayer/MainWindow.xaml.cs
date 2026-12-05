@@ -23,6 +23,7 @@ public partial class MainWindow : Window
     private DownloadManager? _downloads;
     private ProgressSync? _sync;
     private StoryboardService? _storyboards;
+    private LiveEvents? _live;
     private CancellationTokenSource? _openCts;
 
     public MainWindow()
@@ -32,11 +33,13 @@ public partial class MainWindow : Window
         Closed += (_, _) =>
         {
             _downloads?.CancelAll();
+            _live?.Dispose();
             _thumbnails?.Dispose();
             _mediaInfoSync?.Dispose();
             _storyboards?.Dispose();
             _sync?.Dispose(); // anything not yet sent stays queued on disk for next time
         };
+        Activated += (_, _) => CatchUpIfStreamWasDown();
         // Thumbnails now come from the server; drop the old per-PC cache.
         ThumbnailCache.DeleteOldCache();
         ShowLogin();
@@ -62,6 +65,7 @@ public partial class MainWindow : Window
         _store = new LibraryStore(apiClient, _thumbnails, _sync);
         _storyboards = new StoryboardService(apiClient, _store);
         _mediaInfoSync = new MediaInfoSync(apiClient, _store);
+        StartLiveEvents(apiClient, _store);
 
         _downloads?.CancelAll();
         _downloads = new DownloadManager(apiClient, () => TryRenewSessionAsync(apiClient));
@@ -71,6 +75,8 @@ public partial class MainWindow : Window
         _library.LoggedOut += () =>
         {
             CredentialStore.Clear();
+            _live?.Dispose();
+            _live = null;
             _downloads?.CancelAll();
             _downloads = null;
             _storyboards?.Dispose();
@@ -87,6 +93,44 @@ public partial class MainWindow : Window
             ShowLogin();
         };
         RootContent.Content = _library;
+    }
+
+    // Live library updates (SSE_PLAN.md section 6.4 in the link-cloud repo).
+    // Events that arrive before the first library load are ignored by the
+    // store; that load already has them.
+    private void StartLiveEvents(ApiClient apiClient, LibraryStore store)
+    {
+        _live?.Dispose();
+        var live = _live = new LiveEvents(apiClient, () => TryRenewSessionAsync(apiClient));
+        live.LibraryChanged += store.ApplyLiveEvent;
+        // Events sent while the stream was down are lost: reload once to catch up.
+        live.Connected += reconnect =>
+        {
+            if (reconnect) _ = CatchUpAsync(store);
+        };
+        live.Start();
+    }
+
+    // The window came back to the front after the stream had been down a
+    // while (sleep, network change): catch up now rather than waiting for the
+    // reconnect.
+    private void CatchUpIfStreamWasDown()
+    {
+        if (_live?.DownSinceUtc is DateTime since && DateTime.UtcNow - since > TimeSpan.FromSeconds(30) && _store is not null)
+            _ = CatchUpAsync(_store);
+    }
+
+    private static async Task CatchUpAsync(LibraryStore store)
+    {
+        try
+        {
+            await store.ReconcileAsync();
+        }
+        catch (Exception ex)
+        {
+            // Still offline: the next reconnect (or Refresh) tries again.
+            App.LogToFile("Live updates: catch-up refresh", ex);
+        }
     }
 
     // Shows a loading screen straight away, then gets the player engine

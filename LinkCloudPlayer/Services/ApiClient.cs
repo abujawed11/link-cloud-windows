@@ -14,18 +14,27 @@ namespace LinkCloudPlayer.Services;
 public class ApiClient
 {
     private readonly HttpClient _http;
+    // The live-updates stream (SSE) stays open for hours, so it can't use
+    // _http's 100 s timeout. Same handler, so the same login cookie.
+    private readonly HttpClient _streamHttp;
+    private readonly HttpClientHandler _handler;
     private readonly CookieContainer _cookies = new();
     public Uri BaseUri { get; }
 
     public ApiClient(string baseUrl)
     {
         BaseUri = new Uri(baseUrl);
-        var handler = new HttpClientHandler
+        _handler = new HttpClientHandler
         {
             UseCookies = true,
             CookieContainer = _cookies,
         };
-        _http = new HttpClient(handler) { BaseAddress = BaseUri };
+        _http = new HttpClient(_handler, disposeHandler: false) { BaseAddress = BaseUri };
+        _streamHttp = new HttpClient(_handler, disposeHandler: false)
+        {
+            BaseAddress = BaseUri,
+            Timeout = Timeout.InfiniteTimeSpan,
+        };
     }
 
     public async Task<User> LoginAsync(string email, string password)
@@ -54,6 +63,45 @@ public class ApiClient
         var body = await res.Content.ReadFromJsonAsync<FilesEnvelope>()
             ?? throw new ApiException("Empty response from server");
         return body.Files;
+    }
+
+    /// <summary>
+    /// Just these files (the user's own, not trashed), for a live update.
+    /// An id missing from the answer means the file is gone or in the Trash.
+    /// The server takes at most 200 ids per call; this splits longer lists.
+    /// </summary>
+    public async Task<List<FileItem>> GetFilesAsync(IEnumerable<int> ids, bool includeState, CancellationToken ct = default)
+    {
+        var all = new List<FileItem>();
+        foreach (var chunk in ids.Distinct().Chunk(200))
+        {
+            var query = $"/api/files?ids={string.Join(",", chunk)}{(includeState ? "&include=state" : "")}";
+            var res = await _http.GetAsync(query, ct);
+            await EnsureSuccess(res);
+            all.AddRange((await res.Content.ReadFromJsonAsync<FilesEnvelope>(ct))?.Files ?? []);
+        }
+        return all;
+    }
+
+    // ───────── Live updates (SSE_PLAN.md in the link-cloud repo) ─────────
+
+    /// <summary>
+    /// Opens GET /api/jobs/events (Server-Sent Events). Only the headers are
+    /// read; the caller reads the body line by line and disposes the response.
+    /// Throws <see cref="ApiException"/> (StatusCode 401 when the session expired).
+    /// </summary>
+    public async Task<HttpResponseMessage> OpenEventStreamAsync(CancellationToken ct)
+    {
+        var req = new HttpRequestMessage(HttpMethod.Get, "/api/jobs/events");
+        req.Headers.Accept.ParseAdd("text/event-stream");
+        req.Headers.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue { NoCache = true };
+        var res = await _streamHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+        if (!res.IsSuccessStatusCode)
+        {
+            try { await EnsureSuccess(res); }
+            finally { res.Dispose(); }
+        }
+        return res;
     }
 
     // ───────── Rename / Trash (feature-roadmap.md, Phase 1) ─────────
