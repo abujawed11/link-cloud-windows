@@ -10,10 +10,17 @@ namespace LinkCloudPlayer.Services;
 /// GET /api/files/storyboards/active every few seconds and pushes the status
 /// into the library cards and to any open player. Polling stops as soon as
 /// nothing is in progress.
+///
+/// While the live stream (<see cref="LiveEvents"/>) is connected, the server's
+/// `storyboard` events update the status instead (SSE_PLAN.md step 4) and the
+/// 3 s polling pauses. A slow 30 s check stays on as a safety net, because a
+/// job can end without a final event (the worker restarted, or the file was
+/// deleted mid-way). When the stream drops, 3 s polling takes over again.
 /// </summary>
 public sealed class StoryboardService : IDisposable
 {
     private static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan SafetyPollInterval = TimeSpan.FromSeconds(30);
 
     private readonly ApiClient _api;
     private readonly LibraryStore _store;
@@ -22,6 +29,7 @@ public sealed class StoryboardService : IDisposable
     private readonly HashSet<int> _watching = [];
     private bool _polling;
     private bool _disposed;
+    private LiveEvents? _live;
 
     /// <summary>A file's storyboard status changed (UI thread).</summary>
     public event Action<StoryboardStatusItem>? StatusChanged;
@@ -34,6 +42,60 @@ public sealed class StoryboardService : IDisposable
         _timer.Tick += async (_, _) => await PollAsync();
         _store.Changed += WatchBusyCards;
         WatchBusyCards();
+    }
+
+    /// <summary>
+    /// Follows <paramref name="live"/>: its storyboard events update the status
+    /// and slow polling down while it is connected. Pass null to go back to
+    /// polling only (the stream was disposed).
+    /// </summary>
+    public void AttachLiveEvents(LiveEvents? live)
+    {
+        if (_disposed || ReferenceEquals(live, _live)) return;
+        DetachLiveEvents();
+        _live = live;
+        if (live is not null)
+        {
+            live.StoryboardChanged += OnLiveStoryboard;
+            live.Connected += OnLiveConnected;
+            live.Disconnected += OnLiveDisconnected;
+        }
+        UpdateTimer();
+    }
+
+    private void DetachLiveEvents()
+    {
+        if (_live is null) return;
+        _live.StoryboardChanged -= OnLiveStoryboard;
+        _live.Connected -= OnLiveConnected;
+        _live.Disconnected -= OnLiveDisconnected;
+        _live = null;
+    }
+
+    private bool LiveConnected => _live?.IsConnected == true;
+
+    private void OnLiveStoryboard(StoryboardStatusItem item)
+    {
+        if (_disposed) return;
+        // Only files the library knows; events can arrive before the first load.
+        if (_store.Cards.Any(c => c.File.Id == item.Id)) Apply(item);
+    }
+
+    // Events sent while the stream was down are lost: check once now, then
+    // let events (plus the slow safety check) carry on.
+    private void OnLiveConnected(bool reconnect)
+    {
+        if (_disposed) return;
+        UpdateTimer();
+        if (reconnect && _watching.Count > 0) _ = PollAsync();
+    }
+
+    // Back to 3 s polling straight away.
+    private void OnLiveDisconnected()
+    {
+        if (_disposed) return;
+        UpdateTimer();
+        if (_watching.Count > 0) _ = PollAsync();
     }
 
     /// <summary>Videos that have no storyboard yet (or a failed one): "Generate missing".</summary>
@@ -107,6 +169,8 @@ public sealed class StoryboardService : IDisposable
     private void UpdateTimer()
     {
         if (_disposed) return;
+        var interval = LiveConnected ? SafetyPollInterval : PollInterval;
+        if (_timer.Interval != interval) _timer.Interval = interval; // also restarts a running timer
         if (_watching.Count > 0 && !_timer.IsEnabled) _timer.Start();
         else if (_watching.Count == 0 && _timer.IsEnabled) _timer.Stop();
     }
@@ -115,6 +179,7 @@ public sealed class StoryboardService : IDisposable
     {
         _disposed = true;
         _timer.Stop();
+        DetachLiveEvents();
         _store.Changed -= WatchBusyCards;
     }
 }

@@ -50,6 +50,7 @@ public partial class LibraryView : UserControl
         _store.Changed += RebuildSections;
         _store.CardUpdated += OnCardUpdated;
         _store.Changed += UpdateStoryboardButton;
+        _store.FilesArrived += OnFilesArrived;
         _downloads.ItemChanged += OnDownloadChanged;
         UpdateDownloadsBadge();
 
@@ -85,6 +86,13 @@ public partial class LibraryView : UserControl
         if (ReferenceEquals(card, _heroCard)) ShowHero(card);
         RefreshDetailsIfShowing(card);
         UpdateStoryboardButton();
+    }
+
+    // New files arrived live from a download, HLS stream or upload (one toast per batch).
+    private void OnFilesArrived(IReadOnlyList<FileCard> cards)
+    {
+        var message = cards.Count == 1 ? $"Added: {cards[0].DisplayTitle}" : $"{cards.Count} files added";
+        _toasts.Show(message, Glyphs.Add);
     }
 
     /// <summary>Called by MainWindow when the user comes back from the player.</summary>
@@ -291,6 +299,7 @@ public partial class LibraryView : UserControl
     {
         _store.Changed -= RebuildSections;
         _store.CardUpdated -= OnCardUpdated;
+        _store.FilesArrived -= OnFilesArrived;
         _downloads.ItemChanged -= OnDownloadChanged;
         LoggedOut?.Invoke();
     }
