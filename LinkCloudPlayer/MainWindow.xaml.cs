@@ -103,6 +103,8 @@ public partial class MainWindow : Window
         _live?.Dispose();
         var live = _live = new LiveEvents(apiClient, () => TryRenewSessionAsync(apiClient));
         live.LibraryChanged += store.ApplyLiveEvent;
+        // Seek-preview status by event; polling only while the stream is down.
+        _storyboards?.AttachLiveEvents(live);
         // Events sent while the stream was down are lost: reload once to catch up.
         live.Connected += reconnect =>
         {
