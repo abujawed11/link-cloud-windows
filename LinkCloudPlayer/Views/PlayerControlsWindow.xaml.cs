@@ -70,6 +70,7 @@ public partial class PlayerControlsWindow : Window
     private double _speedBps;
     private DateTime _lastTimeAdvance = DateTime.UtcNow;
     private long _lastSeenTime = -1;
+    private readonly long _startMs;    // where playback was opened (resume point; 0 = beginning)
     private bool _netIndicatorShown;
 
     // Network stall hold (see UpdateBuffered). While VLC is starved of data
@@ -142,6 +143,7 @@ public partial class PlayerControlsWindow : Window
         _totalBytes = totalBytes;
         _readBytes = readBytes;
         _bufferBaseMs = startMs;
+        _startMs = startMs;
         _proxy = proxy;
         _preview = preview;
         if (_preview is not null) _preview.Updated += OnPreviewUpdated;
@@ -686,7 +688,11 @@ public partial class PlayerControlsWindow : Window
             // Playback has run dry: hold it (VLC applies the pause as soon
             // as its blocked read returns) and remember where it froze.
             _stallHold = true;
-            _resyncAtMs = _pendingSeekMs ?? _lastSeenTime;
+            // Nothing has played yet (a cold start that stalls while VLC
+            // fetches the index / resume point): resync to where playback
+            // was opened, not to -1 (which would clamp to 0 and lose the
+            // resume point).
+            _resyncAtMs = _pendingSeekMs ?? (_lastSeenTime > 0 ? _lastSeenTime : _startMs);
             _dataFlowingSince = null;
             _mediaPlayer.SetPause(true);
             AppLog.Write("stream.log", $"playback stalled at {_resyncAtMs} ms - holding until data flows again");
