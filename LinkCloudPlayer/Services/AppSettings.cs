@@ -26,6 +26,9 @@ public sealed class AppSettings
     /// <summary>Player mute state, restored for every video opened.</summary>
     public bool PlayerMuted { get; set; }
 
+    /// <summary>Home's Continue Watching section folded away by clicking its header.</summary>
+    public bool ContinueWatchingCollapsed { get; set; }
+
     private static readonly JsonSerializerOptions WriteOptions = new() { WriteIndented = true };
     private static AppSettings? _current;
     public static AppSettings Current => _current ??= Load();

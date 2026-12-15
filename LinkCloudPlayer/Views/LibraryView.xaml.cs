@@ -112,8 +112,9 @@ public partial class LibraryView : UserControl
         var searching = SearchBox.Text.Trim().Length > 0;
 
         var continueCards = _store.ContinueWatching.ToList();
-        ContinueList.ItemsSource = continueCards;
+        _continueCards = continueCards;
         ContinueSection.Visibility = !searching && continueCards.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        UpdateContinueSection();
 
         var favoriteCards = _store.Favorites.ToList();
         FavoritesList.ItemsSource = favoriteCards;
@@ -132,6 +133,66 @@ public partial class LibraryView : UserControl
         EmptyText.Text = searching ? "No titles match your search." : "Your library is empty. Files you download on the server will show up here.";
         EmptyText.Visibility = visibleCount == 0 ? Visibility.Visible : Visibility.Collapsed;
         UpdateSelectionBar();
+    }
+
+    // ───────────────────────── Continue Watching (collapsible) ─────────────────────────
+
+    // Tile is 340 wide + 14 right margin (ContinueCardTemplate).
+    private const double ContinueTileWidth = 354;
+    private const int ContinuePreviewRows = 2;
+    private List<FileCard> _continueCards = [];
+    private bool _continueShowAll;
+    private int _continuePerRow;
+
+    /// <summary>
+    /// Header click folds the whole section (remembered). When open, only the first
+    /// two rows show until "Show all" is clicked.
+    /// </summary>
+    private void UpdateContinueSection()
+    {
+        var collapsed = AppSettings.Current.ContinueWatchingCollapsed;
+        var total = _continueCards.Count;
+
+        ContinueCount.Text = total.ToString();
+        ContinueChevron.Text = collapsed ? "" : ""; // down = open it, up = fold it
+        ContinueBody.Visibility = collapsed ? Visibility.Collapsed : Visibility.Visible;
+        ContinueSection.Margin = new Thickness(0, 0, 0, collapsed ? 10 : 0);
+        if (collapsed) return;
+
+        _continuePerRow = Math.Max(1, (int)(Math.Max(0, Sections.ActualWidth) / ContinueTileWidth));
+        var previewCount = _continuePerRow * ContinuePreviewRows;
+        var limited = total > previewCount;
+
+        ContinueList.ItemsSource = limited && !_continueShowAll ? _continueCards.Take(previewCount).ToList() : _continueCards;
+        ContinueMoreButton.Visibility = limited ? Visibility.Visible : Visibility.Collapsed;
+        ContinueMoreText.Text = _continueShowAll ? "Show less" : $"Show all ({total})";
+        ContinueMoreChevron.Text = _continueShowAll ? "" : "";
+    }
+
+    private void OnContinueHeaderClick(object sender, RoutedEventArgs e)
+    {
+        var settings = AppSettings.Current;
+        settings.ContinueWatchingCollapsed = !settings.ContinueWatchingCollapsed;
+        settings.Save();
+        UpdateContinueSection();
+    }
+
+    private void OnContinueMoreClick(object sender, RoutedEventArgs e)
+    {
+        _continueShowAll = !_continueShowAll;
+        UpdateContinueSection();
+        // "Show less" from far down the list: bring the shrunk section back into view.
+        if (!_continueShowAll)
+            Dispatcher.BeginInvoke(() => ContinueSection.BringIntoView(),
+                System.Windows.Threading.DispatcherPriority.Loaded);
+    }
+
+    // Window resized: tiles per row changed, so the 2-row preview holds a different count.
+    private void OnContinueSectionSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (!e.WidthChanged) return;
+        var perRow = Math.Max(1, (int)(Sections.ActualWidth / ContinueTileWidth));
+        if (perRow != _continuePerRow) UpdateContinueSection();
     }
 
     private void ShowHero(FileCard card)
