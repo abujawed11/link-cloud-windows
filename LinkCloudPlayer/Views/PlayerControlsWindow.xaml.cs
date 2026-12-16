@@ -5,6 +5,7 @@ using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Threading;
 using LibVLCSharp.Shared;
+using LinkCloudPlayer.Models;
 using LinkCloudPlayer.Services;
 using MediaPlayer = LibVLCSharp.Shared.MediaPlayer;
 using Microsoft.Win32;
@@ -86,10 +87,32 @@ public partial class PlayerControlsWindow : Window
 
     // User's track choices, re-applied if the stream is reopened (PlayerView.Reconnect)
     private int? _chosenAudio;
-    private int? _chosenSpu;
-    private readonly List<string> _externalSubtitles = [];
+    private int? _chosenSpu;              // an embedded track, or -1 = Off
+    private ExternalSub? _chosenExternal; // or one of the external subtitle files
     private bool _reapplyTracks;
-    private DispatcherTimer? _reapplyTimer;
+    private bool _tracksStarted;          // first-play track setup has run
+
+    // External subtitle files: the ones saved on the server for this video
+    // (see SubtitleSync) plus any loaded here. They are attached to the
+    // running player one at a time, so each one's track id is known, and
+    // again after a reconnect (a new Media has none).
+    private sealed class ExternalSub
+    {
+        public required string Label;
+        public required string Uri;
+        public SavedSubtitle? Saved;   // null until it's on the server
+        public int? TrackId;           // its SPU track once attached
+        public bool Attached;
+        public bool Removed;           // hidden from the menu (libvlc can't detach a track)
+    }
+    private readonly SubtitleSync? _subtitleSync;
+    private readonly Task<List<SubtitleSync.Local>> _savedSubtitles;
+    private bool _savedSubtitlesMerged;
+    private readonly List<ExternalSub> _externalSubs = [];
+    private readonly SemaphoreSlim _attachLock = new(1, 1);
+    private int _tracksGen;               // bumped on reconnect: stale track work stops
+    private int? _serverSelectedId;       // the server's selected subtitle, as last known
+    private DispatcherTimer? _noticeTimer;
 
     // Seek state
     private bool _scrubbing;
@@ -135,9 +158,12 @@ public partial class PlayerControlsWindow : Window
     /// <param name="proxy">The local stream cache, if playback goes through one.</param>
     /// <param name="preview">Seek-bar preview frames, if the server makes storyboards.</param>
     public PlayerControlsWindow(MediaPlayer mediaPlayer, string title, long totalBytes, Func<long?> readBytes, long startMs,
-        StreamCacheProxy? proxy, StoryboardPreview? preview = null)
+        StreamCacheProxy? proxy, StoryboardPreview? preview = null, SubtitleSync? subtitles = null)
     {
         InitializeComponent();
+        _subtitleSync = subtitles;
+        // Fetched while the stream opens; attached once it plays.
+        _savedSubtitles = subtitles is null ? Task.FromResult(new List<SubtitleSync.Local>()) : LoadSavedSubtitlesAsync(subtitles);
         _mediaPlayer = mediaPlayer;
         TitleText.Text = title;
         _totalBytes = totalBytes;
@@ -192,7 +218,7 @@ public partial class PlayerControlsWindow : Window
         // that teardown call is exactly how this used to hang on close.
         _hideTimer.Stop();
         _bufferTimer.Stop();
-        _reapplyTimer?.Stop();
+        _noticeTimer?.Stop();
         _mediaPlayer.TimeChanged -= OnTimeChanged;
         _mediaPlayer.LengthChanged -= OnLengthChanged;
         _mediaPlayer.Playing -= OnPlaying;
@@ -215,6 +241,9 @@ public partial class PlayerControlsWindow : Window
     {
         Reveal();
         SetBuffering(false);
+        _noticeTimer?.Stop();
+        ErrorText.Tag = null; // a real error, not a notice
+        ErrorText.Foreground = new SolidColorBrush(Color.FromRgb(0xF8, 0x71, 0x71));
         ErrorText.Text = message;
         ErrorText.Visibility = Visibility.Visible;
         ShowChrome();
@@ -239,6 +268,8 @@ public partial class PlayerControlsWindow : Window
         _bufferBaseBytes = 0; // new Media, fresh statistics
         _bufferedFraction = 0;
         _reapplyTracks = true;
+        _tracksGen++; // the old Media's track work is stale
+        foreach (var sub in _externalSubs) { sub.Attached = false; sub.TrackId = null; }
         _stallHold = false;
         _resyncAtMs = null;
         ExpectTimeAnchor(ms);
@@ -254,9 +285,6 @@ public partial class PlayerControlsWindow : Window
         _netIndicatorShown = false;
         RenderSeekBar(_displayFraction);
     }
-
-    /// <summary>Subtitle files the user loaded, as file URIs.</summary>
-    public IReadOnlyList<string> ExternalSubtitles => _externalSubtitles.ToList();
 
     /// <summary>Handles a player keyboard shortcut. Returns true if the key was used.</summary>
     public bool HandleKey(Key key)
@@ -461,7 +489,13 @@ public partial class PlayerControlsWindow : Window
         PlayPauseIcon.Data = (Geometry)FindResource("IconPause");
         SetBuffering(false);
         RestartHideTimer();
-        if (_reapplyTracks) ReapplyTracksWhenReady();
+        if (_reapplyTracks || !_tracksStarted)
+        {
+            var reopened = _reapplyTracks;
+            _reapplyTracks = false;
+            _tracksStarted = true;
+            _ = ApplyTracksWhenReadyAsync(reopened);
+        }
         ApplyVolume(); // libvlc can drop volume/mute set before audio started
         // Safety net in case no TimeChanged arrives (unusual streams).
         if (!_revealed)
@@ -472,26 +506,113 @@ public partial class PlayerControlsWindow : Window
         }
     });
 
-    // After a reconnect: once the reopened stream's tracks are known, put
-    // back the audio/subtitle track and speed the user had picked.
-    private void ReapplyTracksWhenReady()
+    // Once the stream's tracks are known: attach the external subtitle files
+    // (the saved ones on first play, all of them again after a reconnect),
+    // then turn on the subtitle chosen here or saved as selected. After a
+    // reconnect, also put back the audio track and speed the user had picked.
+    private async Task ApplyTracksWhenReadyAsync(bool reopened)
     {
-        _reapplyTracks = false;
-        _reapplyTimer?.Stop();
-        var started = DateTime.UtcNow;
-        _reapplyTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
-        _reapplyTimer.Tick += (_, _) =>
+        var gen = _tracksGen;
+        bool Stale() => _closed || gen != _tracksGen;
+        try
         {
-            if (_closed) { _reapplyTimer?.Stop(); return; }
-            var ready = _mediaPlayer.AudioTrackCount > 0 || _mediaPlayer.SpuCount > 0;
-            if (!ready && DateTime.UtcNow - started < TimeSpan.FromSeconds(6)) return;
-            _reapplyTimer?.Stop();
-            if (_chosenAudio is int audio) _mediaPlayer.SetAudioTrack(audio);
-            if (_chosenSpu is int spu) _mediaPlayer.SetSpu(spu);
-            if (Math.Abs(_rate - 1f) > 0.001f) _mediaPlayer.SetRate(_rate);
-        };
-        _reapplyTimer.Start();
+            var started = DateTime.UtcNow;
+            while (_mediaPlayer.AudioTrackCount == 0 && _mediaPlayer.SpuCount == 0
+                   && DateTime.UtcNow - started < TimeSpan.FromSeconds(6))
+            {
+                await Task.Delay(300);
+                if (Stale()) return;
+            }
+            if (Stale()) return;
+            if (reopened)
+            {
+                if (_chosenAudio is int audio) _mediaPlayer.SetAudioTrack(audio);
+                if (Math.Abs(_rate - 1f) > 0.001f) _mediaPlayer.SetRate(_rate);
+            }
+
+            if (!_savedSubtitlesMerged)
+            {
+                var saved = await _savedSubtitles; // never throws (see LoadSavedSubtitlesAsync)
+                if (_closed) return;
+                if (!_savedSubtitlesMerged)
+                {
+                    _savedSubtitlesMerged = true;
+                    foreach (var local in saved)
+                    {
+                        var sub = new ExternalSub { Label = local.Subtitle.Label, Uri = new Uri(local.Path).AbsoluteUri, Saved = local.Subtitle };
+                        _externalSubs.Add(sub);
+                        if (!local.Subtitle.Selected) continue;
+                        _serverSelectedId = local.Subtitle.Id;
+                        // Unless a subtitle was already picked here while this loaded.
+                        if (_chosenSpu is null && _chosenExternal is null) _chosenExternal = sub;
+                    }
+                }
+                if (Stale()) return;
+            }
+
+            var spuBefore = _mediaPlayer.Spu;
+            if (!await AttachSubtitlesAsync(gen)) return;
+            if (_chosenExternal is { TrackId: int track, Removed: false }) _mediaPlayer.SetSpu(track);
+            else if (_chosenSpu is int spu) _mediaPlayer.SetSpu(spu);
+            else if (_mediaPlayer.Spu != spuBefore) _mediaPlayer.SetSpu(spuBefore); // attaching changed nothing the user chose
+            if (TracksPanel.Visibility == Visibility.Visible) BuildTracksPanel();
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write("subtitles.log", $"track setup failed: {ex.Message}");
+        }
     }
+
+    private static async Task<List<SubtitleSync.Local>> LoadSavedSubtitlesAsync(SubtitleSync sync)
+    {
+        try
+        {
+            return await sync.LoadAsync();
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write("subtitles.log", $"could not load saved subtitles: {ex.Message}");
+            return [];
+        }
+    }
+
+    // Attaches every external subtitle not attached yet, one at a time: the
+    // track that appears after each AddSlave is that file's. Returns false if
+    // the work went stale (window closed, or the stream was reopened).
+    private async Task<bool> AttachSubtitlesAsync(int gen)
+    {
+        await _attachLock.WaitAsync();
+        try
+        {
+            foreach (var sub in _externalSubs.ToList())
+            {
+                if (_closed || gen != _tracksGen) return false;
+                if (sub.Attached || sub.Removed) continue;
+                var before = SpuTrackIds();
+                _mediaPlayer.AddSlave(MediaSlaveType.Subtitle, sub.Uri, false);
+                sub.Attached = true;
+                var started = DateTime.UtcNow;
+                while (DateTime.UtcNow - started < TimeSpan.FromSeconds(3))
+                {
+                    await Task.Delay(100);
+                    if (_closed || gen != _tracksGen) return false;
+                    var added = SpuTrackIds().Except(before).ToList();
+                    if (added.Count == 0) continue;
+                    sub.TrackId = added.Max();
+                    break;
+                }
+                if (sub.TrackId is null) AppLog.Write("subtitles.log", $"no track appeared for {sub.Label}");
+            }
+            return !_closed && gen == _tracksGen;
+        }
+        finally
+        {
+            _attachLock.Release();
+        }
+    }
+
+    private HashSet<int> SpuTrackIds() =>
+        _mediaPlayer.SpuDescription.Select(t => t.Id).Where(id => id != -1).ToHashSet();
 
     // Fades out the startup cover and fades in the bottom bar.
     private void Reveal()
@@ -1055,26 +1176,45 @@ public partial class PlayerControlsWindow : Window
         {
             _mediaPlayer.SetSpu(-1);
             _chosenSpu = -1;
+            _chosenExternal = null;
+            SaveSelectedSubtitle(null);
             BuildTracksPanel();
         }));
         foreach (var track in _mediaPlayer.SpuDescription)
         {
             if (track.Id == -1) continue;
             var id = track.Id;
-            SubtitleOptions.Children.Add(MakeOption(track.Name ?? $"Track {id}", _mediaPlayer.Spu == id, () =>
+            var external = _externalSubs.FirstOrDefault(s => s.TrackId == id);
+            if (external is { Removed: true }) continue;
+            if (external is null)
+            {
+                SubtitleOptions.Children.Add(MakeOption(track.Name ?? $"Track {id}", _mediaPlayer.Spu == id, () =>
+                {
+                    _mediaPlayer.SetSpu(id);
+                    _chosenSpu = id;
+                    _chosenExternal = null;
+                    SaveSelectedSubtitle(null); // an embedded track: no saved file turns on by itself
+                    BuildTracksPanel();
+                }));
+                continue;
+            }
+            SubtitleOptions.Children.Add(MakeOption(external.Label, _mediaPlayer.Spu == id, () =>
             {
                 _mediaPlayer.SetSpu(id);
-                _chosenSpu = id;
+                _chosenSpu = null;
+                _chosenExternal = external;
+                if (external.Saved is { } saved) SaveSelectedSubtitle(saved.Id);
                 BuildTracksPanel();
-            }));
+            }, onRemove: () => RemoveExternalSubtitle(external)));
         }
         SubtitleOptions.Children.Add(MakeOption("Load subtitle file…", false, LoadExternalSubtitle, isAction: true));
     }
 
-    private Button MakeOption(string text, bool selected, Action onClick, bool isAction = false)
+    private Button MakeOption(string text, bool selected, Action onClick, bool isAction = false, Action? onRemove = null)
     {
         var row = new Grid();
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(24) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         var check = new TextBlock { Text = selected ? "✓" : "", FontWeight = FontWeights.Bold };
         var label = new TextBlock
@@ -1088,6 +1228,26 @@ public partial class PlayerControlsWindow : Window
         Grid.SetColumn(label, 1);
         row.Children.Add(check);
         row.Children.Add(label);
+        if (onRemove is not null)
+        {
+            var remove = new TextBlock
+            {
+                Text = "✕",
+                FontSize = 13,
+                Margin = new Thickness(14, 0, 0, 0),
+                Padding = new Thickness(4, 0, 4, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Foreground = new SolidColorBrush(Color.FromArgb(0x99, 0xFF, 0xFF, 0xFF)),
+                Background = new SolidColorBrush(Color.FromArgb(0x01, 0, 0, 0)), // hit-testable (layered window)
+                ToolTip = "Remove this subtitle file (from every device)",
+            };
+            remove.MouseEnter += (_, _) => remove.Foreground = new SolidColorBrush(Color.FromRgb(0xF8, 0x71, 0x71));
+            remove.MouseLeave += (_, _) => remove.Foreground = new SolidColorBrush(Color.FromArgb(0x99, 0xFF, 0xFF, 0xFF));
+            // Handled here, so the option button underneath never sees the click.
+            remove.MouseLeftButtonDown += (_, e) => { e.Handled = true; onRemove(); };
+            Grid.SetColumn(remove, 2);
+            row.Children.Add(remove);
+        }
 
         var button = new Button { Style = (Style)FindResource("OptionButton"), Content = row };
         if (selected) button.Foreground = Brushes.White;
@@ -1104,17 +1264,115 @@ public partial class PlayerControlsWindow : Window
             Title = "Load subtitle file",
         };
         if (dialog.ShowDialog(this) != true) return;
+        _ = LoadExternalSubtitleAsync(dialog.FileName);
+    }
 
-        var uri = new Uri(dialog.FileName).AbsoluteUri;
-        _mediaPlayer.AddSlave(MediaSlaveType.Subtitle, uri, true);
-        _externalSubtitles.Add(uri);
-        _chosenSpu = null; // its track id isn't known yet - leave the selection to libvlc
-        // The added slave takes a moment to register as a selectable track.
-        Dispatcher.InvokeAsync(async () =>
+    // Shows the file right away, then saves it on the server (where it
+    // becomes the selected one) so other devices and later plays get it.
+    private async Task LoadExternalSubtitleAsync(string path)
+    {
+        var sub = new ExternalSub { Label = System.IO.Path.GetFileName(path), Uri = new Uri(path).AbsoluteUri };
+        _externalSubs.Add(sub);
+        _chosenSpu = null;
+        _chosenExternal = sub;
+        var upload = _subtitleSync is not null && SubtitleSync.CanSave(path) ? UploadSubtitleAsync(sub, path) : null;
+
+        try
         {
-            await Task.Delay(600);
-            if (TracksPanel.Visibility == Visibility.Visible) BuildTracksPanel();
+            var gen = _tracksGen;
+            // Before the first play, ApplyTracksWhenReadyAsync attaches and selects it.
+            if (_tracksStarted && await AttachSubtitlesAsync(gen) && sub.TrackId is int track && _chosenExternal == sub)
+                _mediaPlayer.SetSpu(track);
+            if (!_closed && TracksPanel.Visibility == Visibility.Visible) BuildTracksPanel();
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write("subtitles.log", $"could not attach {sub.Label}: {ex.Message}");
+        }
+
+        if (upload is null)
+        {
+            if (_subtitleSync is not null) ShowNotice("Only .srt, .ass, .ssa and .vtt files are saved for other devices");
+            return;
+        }
+        await upload;
+    }
+
+    private async Task UploadSubtitleAsync(ExternalSub sub, string path)
+    {
+        try
+        {
+            var saved = await _subtitleSync!.UploadAsync(path);
+            sub.Saved = saved;
+            _serverSelectedId = saved.Id; // the server selects a new upload
+            if (sub.Removed)
+            {
+                _serverSelectedId = null;
+                await _subtitleSync.DeleteAsync(saved);
+                return;
+            }
+            if (_closed) return;
+            // Picked something else while it uploaded: tell the server that instead.
+            if (_chosenExternal != sub && (_chosenExternal is null || _chosenExternal.Saved is not null))
+                SaveSelectedSubtitle(_chosenExternal?.Saved?.Id);
+            ShowNotice("Subtitle saved - it will load on every device");
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write("subtitles.log", $"could not save {sub.Label} on the server: {ex.Message}");
+            if (!_closed) ShowNotice($"Subtitle not saved to the server: {ex.Message}");
+        }
+    }
+
+    // Tells the server which saved subtitle turns on by itself next time.
+    private void SaveSelectedSubtitle(int? subtitleId)
+    {
+        if (_subtitleSync is null || subtitleId == _serverSelectedId) return;
+        _serverSelectedId = subtitleId;
+        _ = Task.Run(async () =>
+        {
+            try { await _subtitleSync.SelectAsync(subtitleId); }
+            catch (Exception ex) { AppLog.Write("subtitles.log", $"could not save the selected subtitle: {ex.Message}"); }
         });
+    }
+
+    private void RemoveExternalSubtitle(ExternalSub sub)
+    {
+        if (_closed) return;
+        sub.Removed = true;
+        if (sub.TrackId is int track && _mediaPlayer.Spu == track) _mediaPlayer.SetSpu(-1);
+        if (_chosenExternal == sub) _chosenExternal = null;
+        if (sub.Saved is { } saved && _subtitleSync is not null)
+        {
+            if (_serverSelectedId == saved.Id) _serverSelectedId = null;
+            _ = Task.Run(async () =>
+            {
+                try { await _subtitleSync.DeleteAsync(saved); }
+                catch (Exception ex) { AppLog.Write("subtitles.log", $"could not remove subtitle {saved.Id}: {ex.Message}"); }
+            });
+        }
+        // (Still uploading: UploadSubtitleAsync removes it once it's saved.)
+        BuildTracksPanel();
+    }
+
+    // A short message under the title area, gone after a few seconds. Never
+    // hides a real playback error (ShowError).
+    private void ShowNotice(string message)
+    {
+        if (_closed || ErrorText.Visibility == Visibility.Visible && ErrorText.Tag is null) return;
+        ErrorText.Text = message;
+        ErrorText.Tag = "notice";
+        ErrorText.Foreground = Brushes.White;
+        ErrorText.Visibility = Visibility.Visible;
+        _noticeTimer?.Stop();
+        _noticeTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(4) };
+        _noticeTimer.Tick += (_, _) =>
+        {
+            _noticeTimer?.Stop();
+            if (ErrorText.Tag is not null && ErrorText.Text == message) ErrorText.Visibility = Visibility.Collapsed;
+            ErrorText.Tag = null;
+        };
+        _noticeTimer.Start();
     }
 
     // ───────────────────────── Video area mouse ─────────────────────────

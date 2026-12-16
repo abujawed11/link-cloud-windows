@@ -305,6 +305,47 @@ public class ApiClient
         }
     }
 
+    // ───────── External subtitles (saved per video, shared by every device) ─────────
+
+    public async Task<List<SavedSubtitle>> GetSubtitlesAsync(int fileId, CancellationToken ct = default)
+    {
+        var res = await _http.GetAsync($"/api/files/{fileId}/subtitles", ct);
+        await EnsureSuccess(res);
+        return (await res.Content.ReadFromJsonAsync<SubtitlesEnvelope>(ct))?.Subtitles ?? [];
+    }
+
+    /// <summary>Saves a subtitle file for the video; the server makes it the selected one.</summary>
+    public async Task<SavedSubtitle> UploadSubtitleAsync(int fileId, string fileName, byte[] bytes, CancellationToken ct = default)
+    {
+        using var content = new ByteArrayContent(bytes);
+        content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream");
+        var res = await _http.PostAsync($"/api/files/{fileId}/subtitles?name={Uri.EscapeDataString(fileName)}", content, ct);
+        await EnsureSuccess(res);
+        return (await res.Content.ReadFromJsonAsync<SubtitleEnvelope>(ct))?.Subtitle
+            ?? throw new ApiException("Empty response from server");
+    }
+
+    public async Task<byte[]> GetSubtitleBytesAsync(int fileId, int subtitleId, CancellationToken ct = default)
+    {
+        var res = await _http.GetAsync($"/api/files/{fileId}/subtitles/{subtitleId}", ct);
+        await EnsureSuccess(res);
+        return await res.Content.ReadAsByteArrayAsync(ct);
+    }
+
+    /// <summary>Which saved subtitle the player turns on by itself; null = none.</summary>
+    public async Task SelectSubtitleAsync(int fileId, int? subtitleId, CancellationToken ct = default)
+    {
+        var res = await _http.PutAsJsonAsync($"/api/files/{fileId}/subtitles/selected", new { subtitle_id = subtitleId }, ct);
+        await EnsureSuccess(res);
+    }
+
+    public async Task DeleteSubtitleAsync(int fileId, int subtitleId, CancellationToken ct = default)
+    {
+        var res = await _http.DeleteAsync($"/api/files/{fileId}/subtitles/{subtitleId}", ct);
+        if (res.StatusCode == HttpStatusCode.NotFound) return; // already gone
+        await EnsureSuccess(res);
+    }
+
     // ───────── Downloads ─────────
 
     /// <summary>
@@ -411,6 +452,18 @@ public class ApiClient
     {
         [JsonPropertyName("files")]
         public List<MediaStatusItem> Files { get; set; } = [];
+    }
+
+    private class SubtitlesEnvelope
+    {
+        [JsonPropertyName("subtitles")]
+        public List<SavedSubtitle> Subtitles { get; set; } = [];
+    }
+
+    private class SubtitleEnvelope
+    {
+        [JsonPropertyName("subtitle")]
+        public SavedSubtitle? Subtitle { get; set; }
     }
 
     private class ErrorEnvelope

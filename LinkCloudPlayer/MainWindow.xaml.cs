@@ -204,7 +204,8 @@ public partial class MainWindow : Window
         // overlay opens and draws its cover, but the native video surface
         // stays hidden until the loading screen is gone.
         var preview = new StoryboardPreview(apiClient, _storyboards, file); // owned by the player from here
-        var player = new PlayerView(file, title, libVlc, () => apiClient.BuildStreamUrl(file.Id), proxy, startMs, sync, preview)
+        var subtitles = new SubtitleSync(apiClient, file.Id);
+        var player = new PlayerView(file, title, libVlc, () => apiClient.BuildStreamUrl(file.Id), proxy, startMs, sync, preview, subtitles)
         {
             Visibility = Visibility.Hidden,
         };

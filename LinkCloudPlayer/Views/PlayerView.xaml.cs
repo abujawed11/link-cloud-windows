@@ -44,6 +44,7 @@ public partial class PlayerView : UserControl
     private readonly Func<string> _originUrl; // builds it with the current login token
     private StreamCacheProxy? _proxy;
     private readonly StoryboardPreview? _preview; // seek-bar preview frames; owned here
+    private readonly SubtitleSync? _subtitles;     // subtitle files saved on the server
     private readonly MediaPlayer _mediaPlayer;
     private Media _media;
     private readonly DispatcherTimer _progressTimer;
@@ -78,10 +79,11 @@ public partial class PlayerView : UserControl
     /// Built fresh each time, so a reconnect uses the current login token.</param>
     /// <param name="proxy">Local caching proxy, owned (and disposed) by this view from now on.</param>
     public PlayerView(FileItem file, string title, LibVLC libVlc, Func<string> originUrl, StreamCacheProxy? proxy,
-        long startMs, ProgressSync progressSync, StoryboardPreview? preview = null)
+        long startMs, ProgressSync progressSync, StoryboardPreview? preview = null, SubtitleSync? subtitles = null)
     {
         InitializeComponent();
         _preview = preview;
+        _subtitles = subtitles;
         _file = file;
         _startMs = startMs;
         _title = title;
@@ -107,7 +109,7 @@ public partial class PlayerView : UserControl
         // Kept alive (not disposed right after Play) so its read statistics
         // can drive the buffered-range estimate when there's no proxy.
         // Played in OnLoaded, once the video surface's window exists.
-        _media = CreateMedia(startMs, []);
+        _media = CreateMedia(startMs);
 
         _progressTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
         _progressTimer.Tick += (_, _) => SaveProgress(force: false);
@@ -123,7 +125,7 @@ public partial class PlayerView : UserControl
 
         _controls = new PlayerControlsWindow(
             _mediaPlayer, _title, _file.SizeBytes, ReadBytes,
-            _startMs, _proxy, _preview) { Owner = _host };
+            _startMs, _proxy, _preview, _subtitles) { Owner = _host };
         _controls.FullscreenToggleRequested += ToggleFullscreen;
         _controls.ExitFullscreenRequested += () => { if (_isFullscreen) ToggleFullscreen(); };
         _controls.CloseRequested += () => CloseRequested?.Invoke();
@@ -199,9 +201,9 @@ public partial class PlayerView : UserControl
     // ───────────────────────── Errors / end ─────────────────────────
 
     // Media for the current stream source (the proxy, or the server directly
-    // if there's none), starting at startMs. External subtitle files the
-    // user had loaded are re-attached.
-    private Media CreateMedia(long startMs, IReadOnlyList<string> externalSubtitles)
+    // if there's none), starting at startMs. External subtitle files are
+    // attached by PlayerControlsWindow once it plays (so it learns their track ids).
+    private Media CreateMedia(long startMs)
     {
         var media = new Media(_libVlc, _proxy?.Url ?? _originUrl(), FromType.FromLocation);
         // Software decoding (see PlayerEngine); set per-media too, belt and suspenders.
@@ -209,8 +211,6 @@ public partial class PlayerView : UserControl
         media.AddOption($":network-caching={NetworkCachingMs}");
         if (startMs > 0)
             media.AddOption(":start-time=" + (startMs / 1000.0).ToString("0.###", CultureInfo.InvariantCulture));
-        foreach (var uri in externalSubtitles)
-            media.AddSlave(MediaSlaveType.Subtitle, 4, uri);
         return media;
     }
 
@@ -256,11 +256,10 @@ public partial class PlayerView : UserControl
 
         var resumeAt = Interlocked.Read(ref _lastTimeMs);
         Interlocked.Exchange(ref _restartedAtMs, resumeAt);
-        var subtitles = _controls?.ExternalSubtitles ?? [];
         _controls?.OnPlaybackRestarting(resumeAt);
 
         var old = _media;
-        _media = CreateMedia(resumeAt, subtitles);
+        _media = CreateMedia(resumeAt);
         _mediaPlayer.Play(_media);
         old.Dispose();
     }
