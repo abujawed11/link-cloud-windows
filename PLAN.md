@@ -85,3 +85,92 @@ D:\react\link-cloud-windows\
 - Play a file with 2+ audio tracks and confirm the audio menu switches between them live.
 - Load an external `.srt` for a file with no embedded subtitles and confirm it renders.
 - Kill the network mid-playback and confirm a clean error state rather than a crash.
+
+## Series (grouping episodes into shows)
+
+**Status: done (steps 1 and 2), 2026-12-19.** Episodes of the same show,
+e.g. three Mirzapur episodes downloaded one by one, are one card in
+My Library instead of three. The card opens the show's page.
+
+### Step 1: automatic grouping from file names (app only)
+
+- `Models/TitleParser.cs` detects episodes: `S01E03`, `S1 E3`, `S03 EP01`,
+  `S01-E02`, `Season 1 Episode 2`, `5x14`, `Episode 5`, `Ep 5`, `EP05`, `E05`.
+  The text before the tag is the show's name, with the year, release tags and
+  site prefixes removed. The text after it is the episode's title
+  (`Mirzapur.S01E03.Bhaukaal.1080p…` gives show "Mirzapur", S1, E3, "Bhaukaal").
+  A name with no show name before the tag (`S01E03 - x.mkv`) is not grouped.
+- Shows are grouped by a key that ignores case and punctuation
+  (`TitleParser.SeriesKey`), so "Mirzapur" and "mirzapur" are the same show.
+- `Models/FileCard.cs`: episode details (`IsEpisode`, `SeriesName`, `Season`,
+  `EpisodeNumber`, `EpisodeTitle`, `EpisodeCode` "S1 E3"). Episodes show as
+  "Mirzapur · S1 E3" in Continue Watching, My List, the hero and the player.
+  A display name (rename) that reads as an episode wins over the file name.
+- `Models/SeriesCard.cs` (new): one show. It holds the episodes sorted by
+  season and episode, and works out the next episode: the one watched
+  part-way most recently, or else the first unwatched one after the last
+  watched. It also gives the poster, meta line and status line.
+- `Views/LibraryView.Series.cs` (new): grouping, the show card menu and the
+  show page.
+- `Views/Controls/CardTemplateSelector.cs` (new): the grid holds both movie
+  cards and show cards.
+- `Views/LibraryView.xaml`: show card (stacked poster, "N EPISODES" badge,
+  "Resume S1 E3 · 20m left"), episode row template, season tab style, and the
+  show page (banner, Resume/Play and Start Over, season tabs, episode list).
+- What you can do:
+  - Show card menu: play next episode, open series, My List, mark series as
+    watched, download all, delete series.
+  - Episode menu: Go to series.
+  - Search also matches show names and episode titles.
+  - On the show page, Esc goes back, and multi-select and every episode
+    action work there too.
+
+### Step 2: set the series by hand (server + app)
+
+For files whose names don't say it (`MZP_part3.mkv`), or that were grouped
+wrongly. It is saved on the server, so every PC (and later Android) sees it.
+
+**Backend (`link-cloud/backend`)**
+- Migration `src/db/migrations/010_series.sql`, also in `schema.sql`: three
+  new `files` columns.
+  - `series_name`: NULL = automatic (read from the name), `''` = not part of
+    any show, text = in this show.
+  - `series_season`, `series_episode`: NULL = from the name.
+- The three columns are included in every file response (`PUBLIC_COLUMNS`).
+- `POST /api/files/series`, body `{ items: [{ id, series_name, series_season?, series_episode? }] }`,
+  up to 500 items (`fileController.setSeries`, route in `routes/files.js`).
+  Every item is checked before anything is saved. Files that aren't the
+  user's, or are in the Trash, are skipped. It returns `{ files }` and sends
+  one live `library` `updated` event (reason `series`), so other PCs update
+  on their own.
+- **Deploy:** run `npm run db:migrate` **before** starting the new server
+  code, because file listings now read the new columns.
+
+**App**
+- `FileItem`: `SeriesName`, `SeriesSeason`, `SeriesEpisode`.
+- `FileCard`: a series set by hand wins over the name. An empty value takes
+  the video out of shows. Season and episode numbers set by hand win, and
+  are otherwise read from the names.
+- `ApiClient.SetSeriesAsync` and `SeriesAssignment`, and
+  `LibraryStore.SetSeriesAsync`.
+- `DialogHost.FormAsync` (new): a dialog with several fields
+  (series name, season, episode).
+- New actions, each with an Undo toast:
+  - **Add to a series… / Edit episode info…** (video menu): series name,
+    season (optional), episode. "Back to automatic" clears what was set by hand.
+  - **Group as series** (selection bar and selection menu): one name and an
+    optional season for all selected videos. Episode numbers come from the
+    names. Videos without one are numbered in name order ("Ep 2" before
+    "Ep 10"), after numbers already used in that season of the show.
+    Leaving Season empty keeps each video's own season.
+  - **Remove from series** (episode menu): the video shows on its own.
+  - **Rename series… / Ungroup** (show card menu). The show page follows a
+    rename.
+
+### Limits / next
+- An episode with no season number (`Ep 5`) counts as season 1.
+- The same episode in two qualities shows as two rows.
+- Still to do from feature-roadmap.md Phase 3/4: a *TV Shows* sidebar
+  section, and auto-play of the next episode.
+- The web app and the Android app don't read the new columns yet.
+  Their rule should be the same as `FileCard.ParseEpisode`.

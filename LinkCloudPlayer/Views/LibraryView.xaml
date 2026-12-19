@@ -903,6 +903,13 @@
                         <TextBlock Text="Download" Margin="7,0,0,0" />
                     </StackPanel>
                 </Button>
+                <Button Style="{StaticResource PanelButton}" Click="OnSelectionGroup" Margin="0,0,8,0"
+                        ToolTip="Show these videos as one series">
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock Style="{StaticResource IconGlyph}" Text="&#xE7F4;" FontSize="13" />
+                        <TextBlock Text="Group as series" Margin="7,0,0,0" />
+                    </StackPanel>
+                </Button>
                 <Button Style="{StaticResource PanelDangerButton}" Click="OnSelectionDelete" Margin="0,0,8,0">
                     <StackPanel Orientation="Horizontal">
                         <TextBlock Style="{StaticResource IconGlyph}" Text="&#xE74D;" FontSize="13" />

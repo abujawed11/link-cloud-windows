@@ -45,32 +45,55 @@ public class FileCard : INotifyPropertyChanged
     // ───── Episodes (feature-roadmap.md, Phase 3) ─────
 
     /// <summary>
-    /// Episode info. A display name that reads as an episode ("Mirzapur S01E03")
-    /// wins; otherwise the original file name's. So a badly named file can be
-    /// put into its show by renaming it, and renaming an episode to just its
-    /// title ("Bhaukaal") keeps it in the show.
+    /// Episode info. A show set by hand (<see cref="FileItem.SeriesName"/>,
+    /// PLAN.md "Series") wins: "" takes the video out of any show, a name puts
+    /// it into that show, with the season and episode set by hand or else
+    /// read from the names. Otherwise it's automatic: a display name that
+    /// reads as an episode ("Mirzapur S01E03") wins over the original file
+    /// name's, and renaming an episode to just its title ("Bhaukaal") keeps it
+    /// in the show.
     /// </summary>
     private void ParseEpisode()
     {
         _episode = null;
         _episodeTitle = null;
         if (!File.IsVideo) return;
+
+        TitleParser.Result? fromName = null;
+        string? title = null;
         if (File.HasDisplayName)
         {
             var typed = TitleParser.Parse(File.DisplayName!, hasExtension: false);
             if (typed.IsEpisode)
             {
-                _episode = typed;
-                _episodeTitle = typed.EpisodeTitle;
-                return;
+                fromName = typed;
+                title = typed.EpisodeTitle;
             }
         }
-        if (!_parsedFromFile.IsEpisode) return;
-        _episode = _parsedFromFile;
-        _episodeTitle = File.HasDisplayName ? File.DisplayName!.Trim() : _parsedFromFile.EpisodeTitle;
+        if (fromName is null && _parsedFromFile.IsEpisode)
+        {
+            fromName = _parsedFromFile;
+            title = File.HasDisplayName ? File.DisplayName!.Trim() : _parsedFromFile.EpisodeTitle;
+        }
+
+        var byHand = File.SeriesName?.Trim();
+        if (byHand is null)
+        {
+            _episode = fromName;
+            _episodeTitle = title;
+            return;
+        }
+        if (byHand.Length == 0) return; // taken out of any show
+
+        _episode = new TitleParser.Result(byHand, fromName?.Year, _parsedFromFile.Quality, _parsedFromFile.Languages,
+            File.SeriesSeason ?? fromName?.Season, File.SeriesEpisode ?? fromName?.Episode ?? 0);
+        _episodeTitle = title ?? (File.HasDisplayName ? File.DisplayName!.Trim() : null);
     }
 
-    /// <summary>A video whose name has an episode tag (S01E03, 1x03, Ep 3…).</summary>
+    /// <summary>The show was set (or the video taken out of shows) by hand, not read from the name.</summary>
+    public bool IsSeriesSetByHand => File.SeriesName is not null;
+
+    /// <summary>A video in a show: its name has an episode tag (S01E03, 1x03, Ep 3…), or it was put in one by hand.</summary>
     public bool IsEpisode => _episode is not null;
     public string SeriesName => _episode?.Title ?? "";
     /// <summary>Groups episodes into one show, ignoring case and punctuation.</summary>

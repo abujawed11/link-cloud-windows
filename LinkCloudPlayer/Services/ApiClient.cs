@@ -151,6 +151,34 @@ public class ApiClient
         return (await res.Content.ReadFromJsonAsync<BulkEnvelope>())?.Ids ?? [];
     }
 
+    // ───────── Shows set by hand (PLAN.md, "Series") ─────────
+
+    /// <summary>
+    /// Puts files into a show, or takes them out (<c>POST /api/files/series</c>).
+    /// Returns the saved files (without watch state); files that are gone are left out.
+    /// </summary>
+    public async Task<List<FileItem>> SetSeriesAsync(IReadOnlyCollection<SeriesAssignment> items)
+    {
+        var all = new List<FileItem>();
+        foreach (var chunk in items.Chunk(500))
+        {
+            var body = new
+            {
+                items = chunk.Select(i => new
+                {
+                    id = i.FileId,
+                    series_name = i.SeriesName,
+                    series_season = i.Season,
+                    series_episode = i.Episode,
+                }).ToArray(),
+            };
+            var res = await _http.PostAsJsonAsync("/api/files/series", body);
+            await EnsureSuccess(res);
+            all.AddRange((await res.Content.ReadFromJsonAsync<FilesEnvelope>())?.Files ?? []);
+        }
+        return all;
+    }
+
     // ───────── Seek-bar previews (docs/seek-preview-thumbnails.md) ─────────
 
     /// <summary>Generate now / Retry; <paramref name="force"/> regenerates a ready one.</summary>
@@ -479,4 +507,16 @@ public class ApiException(string message) : Exception(message)
 
     /// <summary>The server's "error" text, e.g. "File not found" (a missing file) vs "Not found" (no such route).</summary>
     public string? ServerMessage { get; set; }
+}
+
+/// <summary>
+/// One file's show, set by hand. <paramref name="SeriesName"/>: null = automatic
+/// (read from the name), "" = not part of any show, text = in this show.
+/// Season and episode: null = from the name.
+/// </summary>
+public sealed record SeriesAssignment(int FileId, string? SeriesName, int? Season, int? Episode)
+{
+    /// <summary>What the file has now, for Undo.</summary>
+    public static SeriesAssignment Current(FileItem file) =>
+        new(file.Id, file.SeriesName, file.SeriesSeason, file.SeriesEpisode);
 }

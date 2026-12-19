@@ -172,6 +172,20 @@ public sealed class LibraryStore : IDisposable
         Changed?.Invoke();
     }
 
+    /// <summary>Puts files into a show by hand, or takes them out (PLAN.md, "Series").</summary>
+    public async Task SetSeriesAsync(IReadOnlyCollection<SeriesAssignment> items)
+    {
+        if (items.Count == 0) return;
+        var files = await _api.SetSeriesAsync(items);
+        foreach (var file in files)
+        {
+            if (!_byId.TryGetValue(file.Id, out var card)) continue;
+            file.State = card.File.State; // the answer has no watch state
+            card.UpdateFile(file);
+        }
+        Changed?.Invoke();
+    }
+
     /// <summary>Moves the cards to the Trash. Returns the ones the server actually trashed.</summary>
     public async Task<List<FileCard>> TrashAsync(IReadOnlyCollection<FileCard> cards)
     {
