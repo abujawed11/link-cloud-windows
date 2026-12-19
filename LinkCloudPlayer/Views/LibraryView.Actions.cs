@@ -75,6 +75,9 @@ public partial class LibraryView
                 menu.Item(Glyphs.Play, "Play", () => Play(card, 0), "Enter");
             }
         }
+        // An episode seen outside its show (Continue Watching, My List): a way to the show.
+        if (card.IsEpisode && _openSeries is null && _series.TryGetValue(card.SeriesKey, out var show))
+            menu.Item(Glyphs.TvShows, $"Go to {show.Name}", () => OpenSeries(show));
         menu.Separator();
         if (card.IsFavorite)
             menu.Item(Glyphs.FavoriteFilled, "Remove from My List", () => SetFavorite([card], false));
@@ -88,6 +91,19 @@ public partial class LibraryView
                 menu.Item(Glyphs.Watched, "Mark as watched", () => SetWatched([card], true));
         }
         menu.Separator();
+        if (card.File.IsVideo)
+        {
+            if (card.IsEpisode)
+            {
+                menu.Item(Glyphs.TvShows, "Edit episode info…", () => _ = EditEpisodeAsync(card));
+                menu.Item(Glyphs.Close, "Remove from series", () => _ = RemoveFromSeriesAsync([card]));
+            }
+            else
+            {
+                menu.Item(Glyphs.TvShows, "Add to a series…", () => _ = EditEpisodeAsync(card));
+            }
+            menu.Separator();
+        }
         menu.Submenu(Glyphs.Link, "Copy share link", sub => sub
                 .Item(Glyphs.Link, "Works for 24 hours", () => _ = CopyShareLinkAsync(card, Hours24, downloadLink: false))
                 .Item(Glyphs.Link, "Works for 7 days", () => _ = CopyShareLinkAsync(card, Days7, downloadLink: false), "Ctrl+C")
@@ -126,6 +142,8 @@ public partial class LibraryView
                 () => SetFavorite(selected, !allFavorite))
             .Item(Glyphs.Watched, allWatched ? $"Mark {n} as unwatched" : $"Mark {n} as watched",
                 () => SetWatched(selected, !allWatched))
+            .Separator()
+            .Item(Glyphs.TvShows, $"Group {n} as a series…", () => _ = GroupAsSeriesAsync(selected))
             .Separator()
             .Item(Glyphs.Download, $"Download {n} files", () => _ = DownloadAsync(selected))
             .Separator()
@@ -505,7 +523,7 @@ public partial class LibraryView
     /// <summary>Shift+click: selects everything between the last clicked card and this one (library order).</summary>
     private void SelectRange(FileCard card)
     {
-        var order = _libraryView.Cast<FileCard>().ToList();
+        var order = VisibleCards();
         var from = _selectionAnchor is null ? -1 : order.IndexOf(_selectionAnchor);
         var to = order.IndexOf(card);
         if (from < 0 || to < 0)
@@ -519,7 +537,7 @@ public partial class LibraryView
 
     private void SelectAll()
     {
-        foreach (var card in _libraryView.Cast<FileCard>()) card.IsSelected = true;
+        foreach (var card in VisibleCards()) card.IsSelected = true;
         UpdateSelectionBar();
     }
 
@@ -539,6 +557,7 @@ public partial class LibraryView
     }
 
     private void OnSelectionDownload(object sender, RoutedEventArgs e) => _ = DownloadAsync(SelectedCards());
+    private void OnSelectionGroup(object sender, RoutedEventArgs e) => _ = GroupAsSeriesAsync(SelectedCards());
     private void OnSelectionDelete(object sender, RoutedEventArgs e) => _ = DeleteAsync(SelectedCards(), permanent: false);
     private void OnSelectAll(object sender, RoutedEventArgs e) => SelectAll();
     private void OnSelectionClear(object sender, RoutedEventArgs e) => ClearSelection();
@@ -682,7 +701,7 @@ public partial class LibraryView
     {
         App.LogToFile($"LibraryView: {what}", ex);
         var message = ex is ApiException { StatusCode: System.Net.HttpStatusCode.NotFound }
-            ? $"Couldn't {what}: the server doesn't support this yet (update link-cloud and run the 004 migration), or the file is gone."
+            ? $"Couldn't {what}: the server doesn't support this yet (update link-cloud and run npm run db:migrate), or the file is gone."
             : $"Couldn't {what}: {ex.Message}";
         _toasts.Show(message, Glyphs.Info, duration: TimeSpan.FromSeconds(8));
     }

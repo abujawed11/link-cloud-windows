@@ -14,6 +14,21 @@ public class FileItem
     [JsonPropertyName("display_name")]
     public string? DisplayName { get; set; }
 
+    /// <summary>
+    /// Show set by hand (PLAN.md, "Series"): null = read from the name,
+    /// "" = not part of any show, text = in this show. Older servers don't send it.
+    /// </summary>
+    [JsonPropertyName("series_name")]
+    public string? SeriesName { get; set; }
+
+    /// <summary>Season set by hand; null = from the name. Only used with a <see cref="SeriesName"/>.</summary>
+    [JsonPropertyName("series_season")]
+    public int? SeriesSeason { get; set; }
+
+    /// <summary>Episode number set by hand; null = from the name. Only used with a <see cref="SeriesName"/>.</summary>
+    [JsonPropertyName("series_episode")]
+    public int? SeriesEpisode { get; set; }
+
     [JsonPropertyName("size_bytes")]
     public long SizeBytes { get; set; }
 

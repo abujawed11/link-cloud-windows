@@ -17,6 +17,13 @@ public record DialogButton(string Text, string Result, DialogButtonKind Kind = D
 
 public sealed record PromptResult(string Button, string Text);
 
+/// <param name="Label">Shown above the box.</param>
+/// <param name="Row">Fields with the same row number sit side by side.</param>
+public sealed record FormField(string Label, string Text = "", int Row = 0);
+
+/// <param name="Values">The fields' text, trimmed, in the order they were given.</param>
+public sealed record FormResult(string Button, IReadOnlyList<string> Values);
+
 public sealed class DialogOptions
 {
     public string Title { get; init; } = "";
@@ -121,27 +128,8 @@ public sealed class DialogHost : Grid
     public async Task<PromptResult?> PromptAsync(string title, string? message, string initialText,
         string confirmText, IReadOnlyList<DialogButton> extraButtons, Func<string, string?>? validate = null)
     {
-        var box = new TextBox
-        {
-            Text = initialText,
-            FontSize = 14,
-            Padding = new Thickness(8, 7, 8, 7),
-            Foreground = Brushes.White,
-            CaretBrush = Brushes.White,
-            Background = new SolidColorBrush(Color.FromRgb(0x2A, 0x2A, 0x2A)),
-            BorderBrush = new SolidColorBrush(Color.FromRgb(0x55, 0x55, 0x55)),
-            BorderThickness = new Thickness(1),
-            SelectionBrush = new SolidColorBrush(Color.FromRgb(0xE5, 0x09, 0x14)),
-        };
-        box.Loaded += (_, _) => box.SelectAll();
-        var error = new TextBlock
-        {
-            Foreground = new SolidColorBrush(Color.FromRgb(0xF8, 0x71, 0x71)),
-            FontSize = 12.5,
-            Margin = new Thickness(0, 6, 0, 0),
-            TextWrapping = TextWrapping.Wrap,
-            Visibility = Visibility.Collapsed,
-        };
+        var box = MakeTextBox(initialText);
+        var error = MakeErrorText();
         var panel = new StackPanel();
         panel.Children.Add(box);
         panel.Children.Add(error);
@@ -174,6 +162,101 @@ public sealed class DialogHost : Grid
             panel.Children.Add(error);
         }
     }
+
+    /// <summary>
+    /// A small form of text fields. Returns the button clicked ("ok" for the
+    /// confirm button) and the fields' text; extra buttons skip validation.
+    /// <paramref name="validate"/> returns an error message, or null when the
+    /// values are fine. Null = cancelled.
+    /// </summary>
+    public async Task<FormResult?> FormAsync(string title, string? message, IReadOnlyList<FormField> fields,
+        string confirmText, Func<IReadOnlyList<string>, string?>? validate = null,
+        IReadOnlyList<DialogButton>? extraButtons = null)
+    {
+        var boxes = fields.Select(f => MakeTextBox(f.Text)).ToList();
+        var error = MakeErrorText();
+
+        StackPanel Layout()
+        {
+            var panel = new StackPanel();
+            foreach (var row in fields.Select((f, i) => (f, i)).GroupBy(x => x.f.Row).OrderBy(g => g.Key))
+            {
+                var grid = new Grid { Margin = new Thickness(0, panel.Children.Count == 0 ? 0 : 12, 0, 0) };
+                var column = 0;
+                foreach (var (field, i) in row)
+                {
+                    grid.ColumnDefinitions.Add(new ColumnDefinition());
+                    var cell = new StackPanel { Margin = new Thickness(column == 0 ? 0 : 12, 0, 0, 0) };
+                    cell.Children.Add(new TextBlock
+                    {
+                        Text = field.Label,
+                        FontSize = 12.5,
+                        Foreground = new SolidColorBrush(Color.FromRgb(0xB3, 0xB3, 0xB3)),
+                        Margin = new Thickness(0, 0, 0, 5),
+                    });
+                    (boxes[i].Parent as Panel)?.Children.Remove(boxes[i]); // re-parent on a retry
+                    cell.Children.Add(boxes[i]);
+                    Grid.SetColumn(cell, column++);
+                    grid.Children.Add(cell);
+                }
+                panel.Children.Add(grid);
+            }
+            (error.Parent as Panel)?.Children.Remove(error);
+            panel.Children.Add(error);
+            return panel;
+        }
+
+        while (true)
+        {
+            var result = await ShowAsync(new DialogOptions
+            {
+                Title = title,
+                Message = message,
+                Content = Layout(),
+                Buttons =
+                [
+                    new(confirmText, "ok", DialogButtonKind.Primary, IsDefault: true),
+                    new("Cancel", "cancel"),
+                    .. extraButtons ?? [],
+                ],
+            });
+            if (result is null or "cancel") return null;
+
+            var values = boxes.Select(b => b.Text.Trim()).ToList();
+            if (result != "ok") return new FormResult(result, values);
+            var problem = validate?.Invoke(values);
+            if (problem is null) return new FormResult("ok", values);
+            error.Text = problem;
+            error.Visibility = Visibility.Visible;
+        }
+    }
+
+    private static TextBox MakeTextBox(string text)
+    {
+        var box = new TextBox
+        {
+            Text = text,
+            FontSize = 14,
+            Padding = new Thickness(8, 7, 8, 7),
+            Foreground = Brushes.White,
+            CaretBrush = Brushes.White,
+            Background = new SolidColorBrush(Color.FromRgb(0x2A, 0x2A, 0x2A)),
+            BorderBrush = new SolidColorBrush(Color.FromRgb(0x55, 0x55, 0x55)),
+            BorderThickness = new Thickness(1),
+            SelectionBrush = new SolidColorBrush(Color.FromRgb(0xE5, 0x09, 0x14)),
+        };
+        box.Loaded += (_, _) => box.SelectAll();
+        return box;
+    }
+
+    private static TextBlock MakeErrorText() => new()
+    {
+        Foreground = new SolidColorBrush(Color.FromRgb(0xF8, 0x71, 0x71)),
+        FontSize = 12.5,
+        Margin = new Thickness(0, 6, 0, 0),
+        TextWrapping = TextWrapping.Wrap,
+        Visibility = Visibility.Collapsed,
+    };
 
     private void Complete(string? result)
     {

@@ -20,10 +20,15 @@ public class FileCard : INotifyPropertyChanged
         FilenameLanguages = parsed.Languages;
         _parsedTitle = parsed.Title;
         _parsedYear = parsed.Year;
+        _parsedFromFile = parsed;
+        ParseEpisode();
     }
 
     private readonly string _parsedTitle;
     private readonly int? _parsedYear;
+    private readonly TitleParser.Result _parsedFromFile;
+    private TitleParser.Result? _episode;
+    private string? _episodeTitle;
 
     public FileItem File { get; private set; }
 
@@ -33,12 +38,87 @@ public class FileCard : INotifyPropertyChanged
     public string? Quality { get; }
     public IReadOnlyList<string> FilenameLanguages { get; }
 
-    public string DisplayTitle => Year is int y ? $"{Title} ({y})" : Title;
+    public string DisplayTitle => IsEpisode
+        ? $"{SeriesName} · {EpisodeCode}"
+        : Year is int y ? $"{Title} ({y})" : Title;
+
+    // ───── Episodes (feature-roadmap.md, Phase 3) ─────
+
+    /// <summary>
+    /// Episode info. A show set by hand (<see cref="FileItem.SeriesName"/>,
+    /// PLAN.md "Series") wins: "" takes the video out of any show, a name puts
+    /// it into that show, with the season and episode set by hand or else
+    /// read from the names. Otherwise it's automatic: a display name that
+    /// reads as an episode ("Mirzapur S01E03") wins over the original file
+    /// name's, and renaming an episode to just its title ("Bhaukaal") keeps it
+    /// in the show.
+    /// </summary>
+    private void ParseEpisode()
+    {
+        _episode = null;
+        _episodeTitle = null;
+        if (!File.IsVideo) return;
+
+        TitleParser.Result? fromName = null;
+        string? title = null;
+        if (File.HasDisplayName)
+        {
+            var typed = TitleParser.Parse(File.DisplayName!, hasExtension: false);
+            if (typed.IsEpisode)
+            {
+                fromName = typed;
+                title = typed.EpisodeTitle;
+            }
+        }
+        if (fromName is null && _parsedFromFile.IsEpisode)
+        {
+            fromName = _parsedFromFile;
+            title = File.HasDisplayName ? File.DisplayName!.Trim() : _parsedFromFile.EpisodeTitle;
+        }
+
+        var byHand = File.SeriesName?.Trim();
+        if (byHand is null)
+        {
+            _episode = fromName;
+            _episodeTitle = title;
+            return;
+        }
+        if (byHand.Length == 0) return; // taken out of any show
+
+        _episode = new TitleParser.Result(byHand, fromName?.Year, _parsedFromFile.Quality, _parsedFromFile.Languages,
+            File.SeriesSeason ?? fromName?.Season, File.SeriesEpisode ?? fromName?.Episode ?? 0);
+        _episodeTitle = title ?? (File.HasDisplayName ? File.DisplayName!.Trim() : null);
+    }
+
+    /// <summary>The show was set (or the video taken out of shows) by hand, not read from the name.</summary>
+    public bool IsSeriesSetByHand => File.SeriesName is not null;
+
+    /// <summary>A video in a show: its name has an episode tag (S01E03, 1x03, Ep 3…), or it was put in one by hand.</summary>
+    public bool IsEpisode => _episode is not null;
+    public string SeriesName => _episode?.Title ?? "";
+    /// <summary>Groups episodes into one show, ignoring case and punctuation.</summary>
+    public string SeriesKey => _episode is null ? "" : TitleParser.SeriesKey(_episode.Title);
+    /// <summary>Season from the name; null when it gives only an episode number.</summary>
+    public int? Season => _episode?.Season;
+    /// <summary>For sorting and season tabs: an episode with no season counts as season 1.</summary>
+    public int SeasonNumber => _episode?.Season ?? 1;
+    public int EpisodeNumber => _episode?.Episode ?? 0;
+    public int? SeriesYear => _episode?.Year;
+    public string? EpisodeTitle => _episodeTitle;
+    /// <summary>"S1 E3", or "E3" when there is no season.</summary>
+    public string EpisodeCode => Season is int s ? $"S{s} E{EpisodeNumber}" : $"E{EpisodeNumber}";
+    /// <summary>Episode list heading: "3. Bhaukaal" or "Episode 3".</summary>
+    public string EpisodeHeading => EpisodeTitle is { } t ? $"{EpisodeNumber}. {t}" : $"Episode {EpisodeNumber}";
+    public string EpisodeMetaLine => string.Join("  ·  ", new[]
+    {
+        EpisodeCode, Quality, File.SizeLabel, HasLanguages ? string.Join(", ", Languages) : null,
+    }.Where(s => !string.IsNullOrEmpty(s)));
 
     /// <summary>Takes the server's updated copy of the file (e.g. after a rename).</summary>
     public void UpdateFile(FileItem file)
     {
         File = file;
+        ParseEpisode();
         RaiseAll();
     }
 
