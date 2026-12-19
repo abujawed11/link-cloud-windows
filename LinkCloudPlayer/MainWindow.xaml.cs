@@ -25,6 +25,8 @@ public partial class MainWindow : Window
     private StoryboardService? _storyboards;
     private LiveEvents? _live;
     private CancellationTokenSource? _openCts;
+    private PlayerView? _player;     // the open player (full size or mini), once it has loaded
+    private string _playerTitle = "";
 
     public MainWindow()
     {
@@ -74,6 +76,7 @@ public partial class MainWindow : Window
         _library.PlayRequested += OpenPlayer;
         _library.LoggedOut += () =>
         {
+            ClosePlayer();
             CredentialStore.Clear();
             _live?.Dispose();
             _live = null;
@@ -93,6 +96,7 @@ public partial class MainWindow : Window
             ShowLogin();
         };
         RootContent.Content = _library;
+        RootContent.Visibility = Visibility.Visible;
     }
 
     // Live library updates (SSE_PLAN.md section 6.4 in the link-cloud repo).
@@ -150,7 +154,9 @@ public partial class MainWindow : Window
     {
         if (_apiClient is null || _sync is null) return;
         var sync = _sync;
-        _openCts?.Cancel();
+        // Picked something else while the mini player was playing: that one
+        // stops (its progress is saved) and this one opens full size.
+        ClosePlayer();
         var cts = _openCts = new CancellationTokenSource();
 
         // The loading screen and, later, the player share one container, so
@@ -162,10 +168,12 @@ public partial class MainWindow : Window
         loading.CancelRequested += () =>
         {
             cts.Cancel();
-            if (ReferenceEquals(RootContent.Content, stage)) ReturnToLibrary();
+            if (ReferenceEquals(PlayerLayer.Content, stage)) ReturnToLibrary();
         };
         stage.Children.Add(loading);
-        RootContent.Content = stage;
+        PlayerLayer.Content = stage;
+        RootContent.Visibility = Visibility.Hidden; // stays loaded, out of sight and keyboard reach
+        _playerTitle = title;
         Title = $"{title} - Link Cloud Player";
 
         var originUrl = _apiClient.BuildStreamUrl(file.Id);
@@ -188,13 +196,13 @@ public partial class MainWindow : Window
             // The engine failed; don't leave a started proxy downloading in the background.
             _ = proxyTask.ContinueWith(t => { if (t.IsCompletedSuccessfully) t.Result?.Dispose(); },
                 TaskScheduler.Default);
-            if (ReferenceEquals(RootContent.Content, stage))
+            if (ReferenceEquals(PlayerLayer.Content, stage))
                 loading.ShowError($"Couldn't start the player: {ex.Message}");
             return;
         }
 
         // Backed out (or picked something else) while this was loading.
-        if (cts.IsCancellationRequested || !ReferenceEquals(RootContent.Content, stage))
+        if (cts.IsCancellationRequested || !ReferenceEquals(PlayerLayer.Content, stage))
         {
             proxy?.Dispose();
             return;
@@ -211,8 +219,15 @@ public partial class MainWindow : Window
         };
         player.CloseRequested += () =>
         {
-            player.Shutdown(); // saves progress before the library re-reads it
-            ReturnToLibrary();
+            if (ReferenceEquals(_player, player)) ReturnToLibrary();
+        };
+        player.MinimizeRequested += () =>
+        {
+            if (ReferenceEquals(_player, player)) ShowMiniPlayer();
+        };
+        player.ExpandRequested += () =>
+        {
+            if (ReferenceEquals(_player, player)) ExpandPlayer();
         };
         player.Ready += () =>
         {
@@ -220,6 +235,7 @@ public partial class MainWindow : Window
             player.Visibility = Visibility.Visible;
         };
         stage.Children.Insert(0, player);
+        _player = player;
     }
 
     // The local caching proxy (see StreamCacheProxy). If it can't start -
@@ -275,9 +291,48 @@ public partial class MainWindow : Window
 
     private void ReturnToLibrary()
     {
-        RootContent.Content = _library;
+        var wasMini = _player?.IsMini == true;
+        ClosePlayer();
+        Title = "Link Cloud Player";
+        // From the mini player the library was already showing: just refresh
+        // its progress bars, without jumping the scroll position back.
+        if (wasMini) _library?.OnPlayerProgressChanged();
+        else _library?.OnReturnedFromPlayer();
+    }
+
+    // Stops the player (saving its progress) or an open still loading, and
+    // shows the library again.
+    private void ClosePlayer()
+    {
+        _openCts?.Cancel();
+        _player?.Shutdown(); // saves progress before the library re-reads it
+        _player = null;
+        PlayerLayer.Content = null;
+        RootContent.Visibility = Visibility.Visible;
+        Toasts.Margin = new Thickness(0, 0, 24, 24);
+    }
+
+    // Shrinks the player into the bottom-right corner and brings the library
+    // back, playback carrying on.
+    private void ShowMiniPlayer()
+    {
+        if (_player is null) return;
+        _player.SetMini(true);
+        RootContent.Visibility = Visibility.Visible;
+        // The video draws over everything in the window: keep toasts above it.
+        Toasts.Margin = new Thickness(0, 0, PlayerView.MiniMargin,
+            PlayerView.MiniMargin + PlayerView.MiniHeight + 12);
         Title = "Link Cloud Player";
         _library?.OnReturnedFromPlayer();
+    }
+
+    private void ExpandPlayer()
+    {
+        if (_player is null) return;
+        RootContent.Visibility = Visibility.Hidden;
+        _player.SetMini(false);
+        Toasts.Margin = new Thickness(0, 0, 24, 24);
+        Title = $"{_playerTitle} - Link Cloud Player";
     }
 
     // Windows 10 (20H1+) / 11: dark caption bar so it matches the app.

@@ -8,6 +8,11 @@
         Background="#141414">
     <Grid>
         <ContentControl x:Name="RootContent" Focusable="False" />
+        <!-- The player, over the library: full size, or shrunk to the mini
+             player in the bottom-right corner so the library can be browsed
+             while it plays. Kept apart from RootContent so the library stays
+             loaded underneath. -->
+        <ContentControl x:Name="PlayerLayer" Focusable="False" />
         <!-- Shared overlays (feature-roadmap.md, Phase 0). Note: while a video is
              playing, its native video surface draws over these. -->
         <controls:DialogHost x:Name="Dialogs" />

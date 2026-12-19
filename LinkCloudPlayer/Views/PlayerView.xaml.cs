@@ -35,6 +35,12 @@ public partial class PlayerView : UserControl
     // position this many times before the error is shown.
     private const int MaxReconnects = 3;
 
+    // Mini player: a 16:9 box in the bottom-right corner of the window,
+    // over the library. MainWindow keeps its toasts clear of it.
+    public const double MiniWidth = 400;
+    public const double MiniHeight = 225;
+    public const double MiniMargin = 24;
+
     private readonly FileItem _file;
     private readonly long _startMs;
     private readonly string _title;
@@ -58,6 +64,7 @@ public partial class PlayerView : UserControl
     private bool _ended;
 
     private bool _isFullscreen;
+    private bool _isMini;
     private WINDOWPLACEMENT _restorePlacement;
     private WindowState _restoreState;
     private WindowStyle _restoreStyle;
@@ -65,6 +72,10 @@ public partial class PlayerView : UserControl
 
 
     public event Action? CloseRequested;
+    public event Action? MinimizeRequested; // the user asked for the mini player
+    public event Action? ExpandRequested;   // ...and to go back to full size
+
+    public bool IsMini => _isMini;
 
     /// <summary>
     /// Raised once the controls overlay (with its "Loading..." startup cover)
@@ -129,6 +140,8 @@ public partial class PlayerView : UserControl
         _controls.FullscreenToggleRequested += ToggleFullscreen;
         _controls.ExitFullscreenRequested += () => { if (_isFullscreen) ToggleFullscreen(); };
         _controls.CloseRequested += () => CloseRequested?.Invoke();
+        _controls.MinimizeRequested += () => MinimizeRequested?.Invoke();
+        _controls.ExpandRequested += () => ExpandRequested?.Invoke();
         _controls.ContentRendered += (_, _) => RaiseReady();
         PositionControls(); // in place before it's first shown, not moved after
         _controls.Show();
@@ -175,7 +188,52 @@ public partial class PlayerView : UserControl
 
     // ───────────────────────── Overlay positioning ─────────────────────────
 
-    private void OnHostMoved(object? sender, EventArgs e) => PositionControls();
+    private void OnHostMoved(object? sender, EventArgs e)
+    {
+        PositionControls();
+        // The mini player is anchored to the window's bottom-right corner, so
+        // a resize moves it without changing its size (no Root.SizeChanged):
+        // place the overlay again once layout has caught up.
+        if (_isMini) Dispatcher.BeginInvoke(PositionControls, DispatcherPriority.Loaded);
+    }
+
+    // ───────────────────────── Mini player ─────────────────────────
+    // The view is shrunk in place (never moved to another parent - that would
+    // unload it and stop playback) to a box in the bottom-right corner, so
+    // the library underneath can be browsed while it plays.
+
+    /// <summary>Switches between full size and the mini player.</summary>
+    public void SetMini(bool mini)
+    {
+        if (_cleanedUp || _controls is null || _isMini == mini) return;
+        if (mini && _isFullscreen) ToggleFullscreen();
+        _isMini = mini;
+
+        // Hidden until it has been re-positioned over the new video area.
+        _controls.Opacity = 0;
+        _controls.SetMiniState(mini);
+        if (mini)
+        {
+            HorizontalAlignment = HorizontalAlignment.Right;
+            VerticalAlignment = VerticalAlignment.Bottom;
+            Width = MiniWidth;
+            Height = MiniHeight;
+            Margin = new Thickness(0, 0, MiniMargin, MiniMargin);
+        }
+        else
+        {
+            ClearValue(HorizontalAlignmentProperty);
+            ClearValue(VerticalAlignmentProperty);
+            ClearValue(WidthProperty);
+            ClearValue(HeightProperty);
+            ClearValue(MarginProperty);
+        }
+        Dispatcher.BeginInvoke(() =>
+        {
+            PositionControls();
+            if (_controls is not null) _controls.Opacity = 1;
+        }, DispatcherPriority.Loaded);
+    }
 
     // The controls window is a separate top-level window overlaid on this
     // view - it has to be kept in sync with this view's screen position/size.
@@ -195,6 +253,9 @@ public partial class PlayerView : UserControl
 
     private void OnHostKeyDown(object sender, KeyEventArgs e)
     {
+        // Mini player: the keyboard belongs to the library (search box etc.);
+        // the player only gets keys when its own controls have focus.
+        if (_isMini) return;
         if (_controls is not null && _controls.HandleKey(e.Key)) e.Handled = true;
     }
 

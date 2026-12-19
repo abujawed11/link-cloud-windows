@@ -110,6 +110,12 @@ public partial class LibraryView : UserControl
         }, System.Windows.Threading.DispatcherPriority.Loaded);
     }
 
+    /// <summary>
+    /// Called by MainWindow when the mini player closes: the library was on
+    /// screen all along, so only the watch progress needs re-reading.
+    /// </summary>
+    public void OnPlayerProgressChanged() => _store.ReloadProgress();
+
     private void RebuildSections()
     {
         var searching = SearchBox.Text.Trim().Length > 0;

@@ -145,12 +145,15 @@ public partial class PlayerControlsWindow : Window
     // UI state
     private bool _chromeVisible = true;
     private bool _isFullscreen;
+    private bool _isMini;              // shown as the mini player over the library
     private Point _lastMousePos;
     private float _rate = 1f;
 
     public event Action? FullscreenToggleRequested;
     public event Action? ExitFullscreenRequested;
     public event Action? CloseRequested;
+    public event Action? MinimizeRequested; // switch to the mini player
+    public event Action? ExpandRequested;   // back from the mini player to full size
 
     /// <param name="totalBytes">File size, for the buffered-range estimate (0 = unknown).</param>
     /// <param name="readBytes">Bytes the player has read from the stream so far.</param>
@@ -166,6 +169,7 @@ public partial class PlayerControlsWindow : Window
         _savedSubtitles = subtitles is null ? Task.FromResult(new List<SubtitleSync.Local>()) : LoadSavedSubtitlesAsync(subtitles);
         _mediaPlayer = mediaPlayer;
         TitleText.Text = title;
+        MiniTitleText.Text = title;
         _totalBytes = totalBytes;
         _readBytes = readBytes;
         _bufferBaseMs = startMs;
@@ -194,6 +198,7 @@ public partial class PlayerControlsWindow : Window
         _mediaPlayer.Buffering += OnBuffering;
 
         SeekArea.SizeChanged += (_, _) => RenderSeekBar(_displayFraction);
+        MiniProgress.SizeChanged += (_, _) => RenderSeekBar(_displayFraction);
         PreviewKeyDown += (_, e) => { if (HandleKey(e.Key)) e.Handled = true; };
 
         Loaded += (_, _) =>
@@ -235,6 +240,34 @@ public partial class PlayerControlsWindow : Window
         _isFullscreen = isFullscreen;
         FullscreenIcon.Data = (Geometry)FindResource(isFullscreen ? "IconFullscreenExit" : "IconFullscreen");
         BarTitleText.Text = isFullscreen ? TitleText.Text : "";
+    }
+
+    /// <summary>
+    /// Switches between the full player and the compact mini-player controls.
+    /// PlayerView resizes this window to match.
+    /// </summary>
+    public void SetMiniState(bool mini)
+    {
+        if (_closed || _isMini == mini) return;
+        if (mini) ClosePanels();
+        OnSeekMouseLeave(this, null);
+
+        // Hand the shown/hidden state over to the other set of controls.
+        var old = ActiveChrome;
+        old.BeginAnimation(OpacityProperty, null);
+        old.Visibility = Visibility.Collapsed;
+        _isMini = mini;
+        var now = ActiveChrome;
+        now.BeginAnimation(OpacityProperty, null);
+        now.Opacity = _chromeVisible ? 1 : 0;
+        now.IsHitTestVisible = _chromeVisible;
+        now.Visibility = Visibility.Visible;
+        MiniFrame.Visibility = MiniProgress.Visibility = mini ? Visibility.Visible : Visibility.Collapsed;
+        RenderSeekBar(_displayFraction);
+        // Mini: controls show on hover only (the box has just moved out from
+        // under the mouse, so start hidden). Full size: show them as usual.
+        if (mini) HideChrome();
+        else ShowChrome();
     }
 
     public void ShowError(string message)
@@ -315,8 +348,12 @@ public partial class PlayerControlsWindow : Window
             case Key.M:
                 ToggleMute();
                 return true;
+            case Key.I:
+                (_isMini ? ExpandRequested : MinimizeRequested)?.Invoke();
+                return true;
             case Key.F:
-                FullscreenToggleRequested?.Invoke();
+                if (_isMini) ExpandRequested?.Invoke();
+                else FullscreenToggleRequested?.Invoke();
                 return true;
             case Key.Home:
                 SeekTo(0);
@@ -334,6 +371,7 @@ public partial class PlayerControlsWindow : Window
                 SeekToFraction((key - Key.NumPad0) / 10.0);
                 return true;
             case Key.Back:
+                if (_isMini) return false;
                 CloseRequested?.Invoke();
                 return true;
             case Key.Escape:
@@ -666,6 +704,7 @@ public partial class PlayerControlsWindow : Window
         _displayFraction = fraction;
         var width = SeekArea.ActualWidth;
         SeekFill.Width = fraction * width;
+        MiniProgressFill.Width = fraction * MiniProgress.ActualWidth;
         SeekBufferedFill.Width = _proxy is null ? Math.Max(_bufferedFraction, fraction) * width : 0;
         RenderCachedRanges(width);
         Canvas.SetLeft(SeekThumb, fraction * width - SeekThumb.Width / 2);
@@ -1100,6 +1139,8 @@ public partial class PlayerControlsWindow : Window
     private void OnMuteClick(object sender, RoutedEventArgs e) => ToggleMute();
     private void OnFullscreenClick(object sender, RoutedEventArgs e) => FullscreenToggleRequested?.Invoke();
     private void OnBackClick(object sender, RoutedEventArgs e) => CloseRequested?.Invoke();
+    private void OnMiniPlayerClick(object sender, RoutedEventArgs e) => MinimizeRequested?.Invoke();
+    private void OnExpandClick(object sender, RoutedEventArgs e) => ExpandRequested?.Invoke();
 
     private void OnSpeedClick(object sender, RoutedEventArgs e)
     {
@@ -1387,13 +1428,16 @@ public partial class PlayerControlsWindow : Window
         if (e.ClickCount == 2)
         {
             // The first click of the double-click already toggled playback;
-            // undo that so double-click only changes fullscreen.
+            // undo that so double-click only changes fullscreen (or, in the
+            // mini player, goes back to full size).
             TogglePlayPause(flash: false);
-            FullscreenToggleRequested?.Invoke();
+            if (_isMini) ExpandRequested?.Invoke();
+            else FullscreenToggleRequested?.Invoke();
         }
         else if (e.ClickCount == 1)
         {
-            TogglePlayPause(flash: true);
+            // The mini player's centre button already shows the new state.
+            TogglePlayPause(flash: !_isMini);
         }
     }
 
@@ -1414,10 +1458,14 @@ public partial class PlayerControlsWindow : Window
     private void OnRootMouseLeave(object sender, MouseEventArgs e)
     {
         if (_closed) return;
-        if (CanAutoHide()) HideChrome();
+        // The mini player sits over the library: get out of the way at once.
+        if (CanAutoHide() || (_isMini && !AnyPanelOpen && ErrorText.Visibility != Visibility.Visible)) HideChrome();
     }
 
     // ───────────────────────── Auto-hide ─────────────────────────
+
+    // The set of auto-hiding controls in use: full player or mini player.
+    private FrameworkElement ActiveChrome => _isMini ? MiniChrome : Chrome;
 
     private bool CanAutoHide() =>
         !_closed
@@ -1434,9 +1482,9 @@ public partial class PlayerControlsWindow : Window
         if (!_chromeVisible)
         {
             _chromeVisible = true;
-            Chrome.IsHitTestVisible = true;
+            ActiveChrome.IsHitTestVisible = true;
             Root.Cursor = null;
-            Animate(Chrome, OpacityProperty, 1, 150);
+            Animate(ActiveChrome, OpacityProperty, 1, 150);
         }
         RestartHideTimer();
     }
@@ -1445,9 +1493,9 @@ public partial class PlayerControlsWindow : Window
     {
         if (!_chromeVisible) return;
         _chromeVisible = false;
-        Chrome.IsHitTestVisible = false;
+        ActiveChrome.IsHitTestVisible = false;
         Root.Cursor = Cursors.None;
-        Animate(Chrome, OpacityProperty, 0, 300);
+        Animate(ActiveChrome, OpacityProperty, 0, _isMini ? 150 : 300);
     }
 
     private void RestartHideTimer()
