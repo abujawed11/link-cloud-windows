@@ -20,10 +20,15 @@ public class FileCard : INotifyPropertyChanged
         FilenameLanguages = parsed.Languages;
         _parsedTitle = parsed.Title;
         _parsedYear = parsed.Year;
+        _parsedFromFile = parsed;
+        ParseEpisode();
     }
 
     private readonly string _parsedTitle;
     private readonly int? _parsedYear;
+    private readonly TitleParser.Result _parsedFromFile;
+    private TitleParser.Result? _episode;
+    private string? _episodeTitle;
 
     public FileItem File { get; private set; }
 
@@ -33,12 +38,64 @@ public class FileCard : INotifyPropertyChanged
     public string? Quality { get; }
     public IReadOnlyList<string> FilenameLanguages { get; }
 
-    public string DisplayTitle => Year is int y ? $"{Title} ({y})" : Title;
+    public string DisplayTitle => IsEpisode
+        ? $"{SeriesName} · {EpisodeCode}"
+        : Year is int y ? $"{Title} ({y})" : Title;
+
+    // ───── Episodes (feature-roadmap.md, Phase 3) ─────
+
+    /// <summary>
+    /// Episode info. A display name that reads as an episode ("Mirzapur S01E03")
+    /// wins; otherwise the original file name's. So a badly named file can be
+    /// put into its show by renaming it, and renaming an episode to just its
+    /// title ("Bhaukaal") keeps it in the show.
+    /// </summary>
+    private void ParseEpisode()
+    {
+        _episode = null;
+        _episodeTitle = null;
+        if (!File.IsVideo) return;
+        if (File.HasDisplayName)
+        {
+            var typed = TitleParser.Parse(File.DisplayName!, hasExtension: false);
+            if (typed.IsEpisode)
+            {
+                _episode = typed;
+                _episodeTitle = typed.EpisodeTitle;
+                return;
+            }
+        }
+        if (!_parsedFromFile.IsEpisode) return;
+        _episode = _parsedFromFile;
+        _episodeTitle = File.HasDisplayName ? File.DisplayName!.Trim() : _parsedFromFile.EpisodeTitle;
+    }
+
+    /// <summary>A video whose name has an episode tag (S01E03, 1x03, Ep 3…).</summary>
+    public bool IsEpisode => _episode is not null;
+    public string SeriesName => _episode?.Title ?? "";
+    /// <summary>Groups episodes into one show, ignoring case and punctuation.</summary>
+    public string SeriesKey => _episode is null ? "" : TitleParser.SeriesKey(_episode.Title);
+    /// <summary>Season from the name; null when it gives only an episode number.</summary>
+    public int? Season => _episode?.Season;
+    /// <summary>For sorting and season tabs: an episode with no season counts as season 1.</summary>
+    public int SeasonNumber => _episode?.Season ?? 1;
+    public int EpisodeNumber => _episode?.Episode ?? 0;
+    public int? SeriesYear => _episode?.Year;
+    public string? EpisodeTitle => _episodeTitle;
+    /// <summary>"S1 E3", or "E3" when there is no season.</summary>
+    public string EpisodeCode => Season is int s ? $"S{s} E{EpisodeNumber}" : $"E{EpisodeNumber}";
+    /// <summary>Episode list heading: "3. Bhaukaal" or "Episode 3".</summary>
+    public string EpisodeHeading => EpisodeTitle is { } t ? $"{EpisodeNumber}. {t}" : $"Episode {EpisodeNumber}";
+    public string EpisodeMetaLine => string.Join("  ·  ", new[]
+    {
+        EpisodeCode, Quality, File.SizeLabel, HasLanguages ? string.Join(", ", Languages) : null,
+    }.Where(s => !string.IsNullOrEmpty(s)));
 
     /// <summary>Takes the server's updated copy of the file (e.g. after a rename).</summary>
     public void UpdateFile(FileItem file)
     {
         File = file;
+        ParseEpisode();
         RaiseAll();
     }
 

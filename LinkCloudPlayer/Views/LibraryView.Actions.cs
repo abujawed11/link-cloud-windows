@@ -75,6 +75,9 @@ public partial class LibraryView
                 menu.Item(Glyphs.Play, "Play", () => Play(card, 0), "Enter");
             }
         }
+        // An episode seen outside its show (Continue Watching, My List): a way to the show.
+        if (card.IsEpisode && _openSeries is null && _series.TryGetValue(card.SeriesKey, out var show))
+            menu.Item(Glyphs.TvShows, $"Go to {show.Name}", () => OpenSeries(show));
         menu.Separator();
         if (card.IsFavorite)
             menu.Item(Glyphs.FavoriteFilled, "Remove from My List", () => SetFavorite([card], false));
@@ -505,7 +508,7 @@ public partial class LibraryView
     /// <summary>Shift+click: selects everything between the last clicked card and this one (library order).</summary>
     private void SelectRange(FileCard card)
     {
-        var order = _libraryView.Cast<FileCard>().ToList();
+        var order = VisibleCards();
         var from = _selectionAnchor is null ? -1 : order.IndexOf(_selectionAnchor);
         var to = order.IndexOf(card);
         if (from < 0 || to < 0)
@@ -519,7 +522,7 @@ public partial class LibraryView
 
     private void SelectAll()
     {
-        foreach (var card in _libraryView.Cast<FileCard>()) card.IsSelected = true;
+        foreach (var card in VisibleCards()) card.IsSelected = true;
         UpdateSelectionBar();
     }
 

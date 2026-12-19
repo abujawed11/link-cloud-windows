@@ -21,7 +21,8 @@ public partial class LibraryView : UserControl
     private readonly DialogHost _dialogs;
     private readonly DownloadManager _downloads;
     private readonly StoryboardService _storyboards;
-    private readonly ICollectionView _libraryView;
+    /// <summary>What the library grid shows: <see cref="FileCard"/>s and <see cref="SeriesCard"/>s, newest first.</summary>
+    private List<object> _libraryItems = [];
     private FileCard? _heroCard;
     private FileCard? _resumeCard;
     private bool _loadedOnce;
@@ -42,10 +43,6 @@ public partial class LibraryView : UserControl
         _downloads = downloads;
         UserEmailText.Text = user.Email;
         AvatarText.Text = user.Email.Length > 0 ? user.Email[..1].ToUpperInvariant() : "?";
-
-        _libraryView = new CollectionViewSource { Source = _store.Cards }.View;
-        _libraryView.Filter = MatchesSearch;
-        LibraryList.ItemsSource = _libraryView;
 
         _store.Changed += RebuildSections;
         _store.CardUpdated += OnCardUpdated;
@@ -84,6 +81,11 @@ public partial class LibraryView : UserControl
     private void OnCardUpdated(FileCard card)
     {
         if (ReferenceEquals(card, _heroCard)) ShowHero(card);
+        if (card.IsEpisode && _series.TryGetValue(card.SeriesKey, out var show))
+        {
+            show.Refresh();
+            if (ReferenceEquals(show, _openSeries)) UpdateSeriesPage();
+        }
         RefreshDetailsIfShowing(card);
         UpdateStoryboardButton();
     }
@@ -103,6 +105,7 @@ public partial class LibraryView : UserControl
         Dispatcher.BeginInvoke(() =>
         {
             MainScroll.ScrollToVerticalOffset(_savedScrollOffset);
+            SeriesScroll.ScrollToVerticalOffset(_savedSeriesScrollOffset);
             Focus();
         }, System.Windows.Threading.DispatcherPriority.Loaded);
     }
@@ -127,11 +130,28 @@ public partial class LibraryView : UserControl
         // Leave room for the floating nav bar when there is no hero above.
         Sections.Margin = new Thickness(48, Hero.Visibility == Visibility.Visible ? 8 : 90, 30, 40);
 
-        _libraryView.Refresh();
-        var visibleCount = _libraryView.Cast<object>().Count();
+        UpdateSeries();
+        var query = SearchBox.Text.Trim();
+        var items = new List<object>();
+        var placed = new HashSet<string>();
+        foreach (var card in _store.Cards) // newest first: a show sits where its newest episode would
+        {
+            if (card.IsEpisode && _series.TryGetValue(card.SeriesKey, out var show))
+            {
+                if (placed.Add(show.Key) && SeriesMatchesSearch(show, query)) items.Add(show);
+            }
+            else if (MatchesSearch(card, query))
+            {
+                items.Add(card);
+            }
+        }
+        _libraryItems = items;
+        LibraryList.ItemsSource = items;
+        var visibleCount = items.Count;
         LibraryHeader.Text = searching ? $"Results for \"{SearchBox.Text.Trim()}\"" : "My Library";
         EmptyText.Text = searching ? "No titles match your search." : "Your library is empty. Files you download on the server will show up here.";
         EmptyText.Visibility = visibleCount == 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (_openSeries is not null) UpdateSeriesPage();
         UpdateSelectionBar();
     }
 
@@ -199,7 +219,7 @@ public partial class LibraryView : UserControl
     {
         Hero.Visibility = Visibility.Visible;
         HeroImage.ImageSource = card.Thumbnail;
-        HeroTitle.Text = card.Title;
+        HeroTitle.Text = card.IsEpisode ? card.DisplayTitle : card.Title;
         HeroMeta.Text = card.MetaLine;
         HeroLanguages.Text = card.HasLanguages ? "Audio: " + card.LanguagesLabel : "";
         HeroLanguages.Visibility = card.HasLanguages ? Visibility.Visible : Visibility.Collapsed;
@@ -219,15 +239,20 @@ public partial class LibraryView : UserControl
 
     // ───────────────────────── Search ─────────────────────────
 
-    private bool MatchesSearch(object obj)
+    private static bool MatchesSearch(FileCard c, string query)
     {
-        if (obj is not FileCard c) return false;
-        var query = SearchBox.Text.Trim();
         if (query.Length == 0) return true;
         return c.File.OriginalName.Contains(query, StringComparison.OrdinalIgnoreCase)
                || c.Title.Contains(query, StringComparison.OrdinalIgnoreCase)
+               || (c.IsEpisode && (c.SeriesName.Contains(query, StringComparison.OrdinalIgnoreCase)
+                                   || (c.EpisodeTitle?.Contains(query, StringComparison.OrdinalIgnoreCase) ?? false)))
                || c.Languages.Any(l => l.Contains(query, StringComparison.OrdinalIgnoreCase));
     }
+
+    private static bool SeriesMatchesSearch(SeriesCard show, string query) =>
+        query.Length == 0
+        || show.Name.Contains(query, StringComparison.OrdinalIgnoreCase)
+        || show.Episodes.Any(e => MatchesSearch(e, query));
 
     private void OnSearchChanged(object sender, TextChangedEventArgs e)
     {
@@ -285,6 +310,7 @@ public partial class LibraryView : UserControl
         HideError();
         SidePanelHost.Close();
         _savedScrollOffset = MainScroll.VerticalOffset;
+        _savedSeriesScrollOffset = SeriesScroll.VerticalOffset;
         PlayRequested?.Invoke(card.File, card.DisplayTitle, startMs);
     }
 
@@ -338,6 +364,11 @@ public partial class LibraryView : UserControl
         if (e.Key == Key.Escape && ResumeOverlay.Visibility == Visibility.Visible)
         {
             HideResumePrompt();
+            e.Handled = true;
+        }
+        else if (e.Key == Key.Escape && _openSeries is not null && !IsSelecting && !SidePanelHost.IsOpen)
+        {
+            CloseSeries();
             e.Handled = true;
         }
         else if (HandleShortcut(e))
